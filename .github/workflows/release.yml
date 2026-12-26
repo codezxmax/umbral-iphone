@@ -39,24 +39,19 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $shortSha = $env:GITHUB_SHA.Substring(0, 7)
-          $notes = @"
-          Compilación automática de **Umbral iPhone** para Windows x64 (commit ``$shortSha``).
+          $notesTemplate = @'
+          Compilación automática de **Umbral iPhone** para Windows x64 (commit `SHORT_SHA`).
 
           ### Descarga rápida
           - **`umbral-iphone.exe`**: ejecutable directo (sin ventana CMD, con ícono propio).
           - **`Umbral-iPhone-Windows-x64.zip`**: incluye el ejecutable + `API.md` + `fairplay_abi.h` + `LICENSE`.
 
           > Para completar el handshake FairPlay `/fp-setup`, coloca tu `fairplay.dll` compatible con `fairplay_abi.h` junto a `umbral-iphone.exe`.
-          "@
+          '@
+          $notes = $notesTemplate.Replace('SHORT_SHA', $shortSha)
 
-          $exists = $true
-          try {
-            gh release view latest | Out-Null
-          } catch {
-            $exists = $false
-          }
-
-          if ($exists) {
+          gh release view latest *> $null
+          if ($LASTEXITCODE -eq 0) {
             git tag -f latest
             git push -f origin latest
             gh release edit latest --title "Umbral iPhone — Latest ($shortSha)" --notes $notes --latest
