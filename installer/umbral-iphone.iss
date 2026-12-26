@@ -59,7 +59,7 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: de
 [Run]
 ; Configurar reglas de Firewall automáticamente si el usuario dejó marcada la opción
 Filename: "netsh"; Parameters: "advfirewall firewall delete rule name=""Umbral iPhone"""; Flags: runhidden; Tasks: firewall
-Filename: "netsh"; Parameters: "advfirewall firewall add rule name=""Umbral iPhone"" dir=in action=allow program=""{app}\{#MyAppExeName}"" enable=yes profile=private,domain"; Flags: runhidden; Tasks: firewall
+Filename: "netsh"; Parameters: "advfirewall firewall add rule name=""Umbral iPhone"" dir=in action=allow program=""{app}\{#MyAppExeName}"" enable=yes profile=any"; Flags: runhidden; Tasks: firewall
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]

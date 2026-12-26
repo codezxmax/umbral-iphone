@@ -45,11 +45,29 @@ impl Default for AppConfig {
     }
 }
 
+pub fn appdata_dir() -> Option<PathBuf> {
+    std::env::var_os("APPDATA").map(|p| PathBuf::from(p).join("Umbral iPhone"))
+}
+
 pub fn config_path() -> PathBuf {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            return dir.join("umbral.ini");
+            let local_ini = dir.join("umbral.ini");
+            if local_ini.exists() {
+                return local_ini;
+            }
+            // En instalaciones bajo Program Files la carpeta del .exe es de solo lectura:
+            // probar escritura y usar %APPDATA%\Umbral iPhone\umbral.ini si no es escribible.
+            let probe = dir.join(".umbral_write_test");
+            if fs::write(&probe, b"").is_ok() {
+                let _ = fs::remove_file(&probe);
+                return local_ini;
+            }
         }
+    }
+    if let Some(app_dir) = appdata_dir() {
+        let _ = fs::create_dir_all(&app_dir);
+        return app_dir.join("umbral.ini");
     }
     PathBuf::from("umbral.ini")
 }

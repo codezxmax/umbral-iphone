@@ -226,6 +226,12 @@ pub fn load_default_provider(explicit_path: Option<&str>) -> (Box<dyn FairPlayPr
             candidates.push(dir.join("fairplay.dll"));
         }
     }
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        candidates.push(PathBuf::from(appdata).join("Umbral iPhone").join("fairplay.dll"));
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        candidates.push(PathBuf::from(local).join("Umbral iPhone").join("fairplay.dll"));
+    }
     candidates.push(PathBuf::from("fairplay.dll"));
 
     for path in candidates {
