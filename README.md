@@ -1,69 +1,151 @@
+<div align="center">
+
 # Umbral iPhone
 
-Receptor inalámbrico **AirPlay Mirroring ("Duplicar pantalla")** para Windows construido desde cero en **Rust puro (0 dependencias externas en `Cargo.toml`)**, con ventana nativa sin bordes de Windows 11, video 4K UHD, audio sincronizado y API local HTTP/JSON para conectarlo desde cualquier lenguaje de programación.
+**Receptor inalámbrico AirPlay Mirroring (*"Duplicar pantalla"*) para Windows, construido desde cero en Rust puro — sin librerías externas.**
 
-## Descarga directa
+[![Release](https://img.shields.io/github/v/release/codezxmax/umbral-iphone?include_prereleases&label=Descarga&color=2dd4bf&style=for-the-badge)](https://github.com/codezxmax/umbral-iphone/releases/latest)
+[![Build](https://img.shields.io/github/actions/workflow/status/codezxmax/umbral-iphone/release.yml?branch=main&label=Windows%20Build&style=for-the-badge)](https://github.com/codezxmax/umbral-iphone/actions)
+[![Rust](https://img.shields.io/badge/Rust-0%20Crates-orange?style=for-the-badge&logo=rust)](Cargo.toml)
+[![Platform](https://img.shields.io/badge/Windows-10%20%2F%2011-0078D6?style=for-the-badge&logo=windows)](https://github.com/codezxmax/umbral-iphone/releases/latest)
+[![License: MIT](https://img.shields.io/badge/Licencia-MIT-3b82f6?style=for-the-badge)](LICENSE)
 
-Si solo quieres usar la aplicación sin compilar, descarga el instalador **`Umbral-iPhone-Setup.exe`** (o la versión portable `.zip`) desde [**Releases**](https://github.com/codezxmax/umbral-iphone/releases/latest) *(se actualiza automáticamente con cada cambio en `main`)*.
+[**Descargar Instalador (.exe)**](https://github.com/codezxmax/umbral-iphone/releases/latest) · [**Documentación de la API**](API.md) · [**Reportar un problema**](https://github.com/codezxmax/umbral-iphone/issues)
+
+</div>
+
+---
+
+## ¿Qué es Umbral iPhone?
+
+**Umbral iPhone** convierte tu PC con Windows en un receptor nativo de **Duplicar pantalla (AirPlay)** para iPhone y iPad, sin depender de ningún crate externo en `Cargo.toml` y compilando en un ejecutable nativo ligero (~700 KB) sin ventana de consola.
+
+Toda la pila de red, criptografía, decodificación de video, audio y ventana gráfica de Windows 11 está implementada directamente sobre la biblioteca estándar de Rust y llamadas FFI nativas del sistema operativo.
+
+---
+
+## Descarga rápida
+
+> [!TIP]
+> Si solo quieres usar la aplicación sin compilar código, entra a [**Releases**](https://github.com/codezxmax/umbral-iphone/releases/latest) *(se actualiza automáticamente con cada mejora)*:
+> - **`Umbral-iPhone-Setup.exe`** *(Recomendado)* — Instalador oficial para Windows con acceso directo en Escritorio/Menú Inicio, desinstalador y configuración automática del Firewall.
+> - **`Umbral-iPhone-Windows-x64.zip`** — Versión portable lista para descomprimir y usar.
+
+---
 
 ## Características principales
 
-- **0 crates externos**: 100% biblioteca estándar de Rust + FFI directo a DLLs nativas de Windows (`user32`, `gdi32`, `dwmapi`, `ole32`, `mfplat`, `winmm`, `ws2_32`).
-- **Pila AirPlay desde cero**:
-  - Responder **mDNS / Bonjour** (`224.0.0.251:5353`) con `SO_REUSEADDR`.
-  - Servidor **RTSP / HTTP** (TCP 7000) y receptor de video **Mirroring H.264** (TCP 7100).
-  - Codificador/decodificador **Apple Binary Plist (`bplist00`)**.
-  - Criptografía desde cero verificada con vectores NIST/RFC: **SHA-512**, **AES-128-CTR**, **AES-128-CBC**, **X25519** y **Ed25519**.
-  - Interfaz enchufable **`FairPlayProvider`** ([fairplay_abi.h](fairplay_abi.h)) con carga dinámica de `fairplay.dll`.
-- **Video HD y Audio sincronizado**:
-  - Lienzo **4K UHD (`3840×2160`)** para máxima nitidez en vertical (`~998×2160`) y horizontal.
-  - Decodificador H.264 nativo vía **Windows Media Foundation** + escalador bilineal HD + doble buffer sin parpadeo.
-  - Audio AirPlay RAOP (UDP 7011) con reordenamiento RTP, sincronización A/V ajustable en vivo (`+` / `-`), control de volumen con la rueda del mouse y silencio (`V`).
-- **Ventana flotante de Windows 11**:
-  - Sin barra de título, esquinas redondeadas nativas, bloqueo automático de relación de aspecto al redimensionar o rotar.
-  - **Modo Fantasma (`G` / `Ctrl+Alt+G`)** para atravesar clics + **Fijar siempre arriba (`T`)** + **Opacidad ajustable**.
-  - **Mejora de imagen en vivo**: Filtro Nitidez HD (`N`), Brillo y Contraste.
-  - **Rotación (`Q`/`E`)**, **Modo Espejo (`H`)**, **Captura al portapapeles (`S`)**, barra flotante auto-ocultable y persistencia automática en `umbral.ini`.
-- **Multi-idioma**: detección automática del idioma de Windows (Español, English, Português, Français, Deutsch, Italiano, 日本語, 中文).
-- **API local para cualquier lenguaje**: servidor HTTP/JSON en `http://127.0.0.1:7200` (ver [API.md](API.md) con ejemplos en Python, JavaScript, C#, Go y PowerShell).
+<table>
+<tr>
+<td width="50%" valign="top">
 
-## Atajos de teclado
+### Video 4K UHD y Ventana Windows 11
+- **Alta nitidez real**: anuncia un lienzo **4K UHD (`3840×2160`)** para recibir el iPhone vertical a `~998×2160` (4× más píxeles que 1080p).
+- **Cero parpadeo**: renderizado con doble buffer (`BitBlt` atómico) y escalador bilineal HD en Rust puro.
+- **Sin bordes (`frameless`)**: esquinas redondeadas nativas de Windows 11, sin barra de título y con proporción exacta al redimensionar o rotar.
+- **Mejora de imagen en vivo**: filtro **Nitidez HD (`N`)**, **Brillo**, **Contraste**, **Rotación 90° (`Q`/`E`)** y **Espejo horizontal (`H`)**.
 
-| Atajo | Acción |
+</td>
+<td width="50%" valign="top">
+
+### Audio, Productividad y Control
+- **Audio AirPlay sincronizado**: receptor UDP RTP con reordenamiento de paquetes, control de volumen con la **rueda del mouse**, silencio (`V`) y ajuste fino de sincronización A/V (`+`/`-`).
+- **Modo Fantasma (`G` / `Ctrl+Alt+G`)**: fija el iPhone en una esquina con opacidad reducida dejando que tus clics atraviesen la ventana hacia juegos u otras apps.
+- **Barra flotante auto-ocultable**: al pasar el mouse arriba aparecen accesos rápidos (**Fijar · Captura al portapapeles `Ctrl+V` · Silencio · Cerrar**).
+- **Recuperación automática + `umbral.ini`**: recuerda tu posición, tamaño, filtros, idioma y opacidad, y recupera la señal automáticamente al cambiar de app.
+
+</td>
+</tr>
+</table>
+
+### Compatible con cualquier lenguaje de programación
+Al abrirse, **Umbral iPhone** expone una **API local HTTP/JSON** en `http://127.0.0.1:7200` (con CORS habilitado) para leer el estado en vivo, obtener el fotograma actual (`GET /api/frame.bmp`) y controlar cualquier función desde **Python, JavaScript, C#, Go, Java, C++, PowerShell o curl** sin instalar SDKs.  
+👉 Consulta todos los endpoints y ejemplos listos para copiar en [**API.md**](API.md).
+
+---
+
+## Cómo conectar tu iPhone
+
+1. Conecta tu **iPhone** y tu **PC** a la misma red Wi-Fi.
+2. Abre **Umbral iPhone** en tu PC.
+3. En tu iPhone, desliza el **Centro de Control** → toca **Duplicar pantalla** → selecciona **Umbral iPhone**.
+
+> [!NOTE]
+> **Sobre FairPlay (`/fp-setup`)**: este repositorio público contiene exclusivamente código original bajo licencia MIT y no distribuye tablas DRM propietarias de Apple. Para completar el handshake FairPlay de iOS, coloca tu biblioteca `fairplay.dll` compatible con la interfaz C documentada en [`fairplay_abi.h`](fairplay_abi.h) en la misma carpeta que `umbral-iphone.exe` (o indícala con `--fairplay ruta\a\fairplay.dll`).  
+> Para reproducir audio AAC-ELD en Windows, asegúrate de tener `ffmpeg` disponible en el `PATH`.
+
+---
+
+## Controles y atajos de teclado
+
+| Acción | Control / Atajo |
 | :--- | :--- |
-| Arrastrar ventana / bordes | Mover / Redimensionar (proporción exacta) |
-| Rueda del mouse | Subir / bajar volumen local |
-| `V` | Silenciar / activar audio |
-| `S` | Captura de pantalla (guarda en Imágenes y copia al portapapeles) |
-| `T` | Fijar siempre arriba |
-| `G` / `Ctrl+Alt+G` | Modo Fantasma (atravesar clics; `Ctrl+Alt+G` funciona globalmente) |
-| `Q` / `E` | Rotar `-90°` / `+90°` |
-| `H` | Modo Espejo horizontal |
-| `N` | Filtro Nitidez HD |
-| `+` / `-` | Ajustar sincronización de audio (`±25 ms`) |
-| `F11` / Doble clic | Pantalla completa |
-| `M` | Minimizar |
-| `Esc` | Salir de pantalla completa / Cerrar |
-| Clic derecho | Menú completo (Imagen, Opacidad, Sync, Idioma) |
+| Mover / Redimensionar ventana | Arrastrar cualquier zona / Arrastrar bordes o esquinas |
+| Subir / bajar volumen local | **Rueda del mouse** sobre la ventana |
+| Silenciar / activar audio | **`V`** |
+| Captura HD (guarda en *Imágenes* y copia al portapapeles) | **`S`** |
+| Fijar siempre arriba | **`T`** |
+| **Modo Fantasma** (atravesar clics; funciona desde cualquier app) | **`G`** / **`Ctrl + Alt + G`** |
+| Rotar `-90°` / `+90°` | **`Q`** / **`E`** |
+| Modo Espejo horizontal | **`H`** |
+| Filtro de Nitidez HD | **`N`** |
+| Ajustar sincronización de audio (`±25 ms`) | **`+`** / **`-`** |
+| Pantalla completa | **`F11`** / **`F`** / **Doble clic** |
+| Minimizar / Cerrar | **`M`** / **`Esc`** |
+| Menú completo (Imagen, Opacidad, Sync, Idioma) | **Clic derecho** |
 
-## Compilación
+---
 
-Requisitos: Rust (`cargo`) y Windows 10/11 (con `ffmpeg` en el `PATH` para audio AAC-ELD).
+## Arquitectura (100% Rust puro · 0 dependencias)
+
+```mermaid
+flowchart LR
+    iPhone["iPhone (AirPlay)"] -->|"UDP 5353"| mDNS["mdns.rs<br/>mDNS / Bonjour"]
+    iPhone -->|"TCP 7000"| AirPlay["airplay.rs<br/>RTSP/HTTP · bplist00<br/>X25519 · Ed25519 · FairPlay"]
+    iPhone -->|"TCP 7100 (H.264 AES-CTR)"| Video["h264_mf.rs<br/>Media Foundation MFT"]
+    iPhone -->|"UDP 7011 (RTP AES-CBC)"| Audio["audio.rs<br/>RTP Reorder · WinMM"]
+    Video --> UI["win32_window.rs<br/>Win32 · DWM · Bilinear HD"]
+    API["api.rs<br/>HTTP/JSON 127.0.0.1:7200"] <--> UI
+```
+
+| Módulo | Responsabilidad |
+| :--- | :--- |
+| [`src/mdns.rs`](src/mdns.rs) | Responder mDNS / DNS-SD (`_airplay._tcp` y `_raop._tcp`) con `SO_REUSEADDR` vía WinSock2 |
+| [`src/crypto.rs`](src/crypto.rs) | Implementación desde cero de **SHA-512, AES-128-CTR, AES-128-CBC, X25519 y Ed25519** (verificada con vectores NIST/RFC) |
+| [`src/bplist.rs`](src/bplist.rs) | Parser y serializador de **Apple Binary Plist (`bplist00`)** |
+| [`src/airplay.rs`](src/airplay.rs) | Servidor RTSP/HTTP AirPlay, negociación de streams y receptor TCP de video con recuperación automática |
+| [`src/fairplay.rs`](src/fairplay.rs) | Trait `FairPlayProvider` + cargador dinámico FFI de `fairplay.dll` ([`fairplay_abi.h`](fairplay_abi.h)) |
+| [`src/h264_mf.rs`](src/h264_mf.rs) | Decodificador H.264 de baja latencia vía COM FFI a Windows Media Foundation + conversión NV12 → BGRA |
+| [`src/audio.rs`](src/audio.rs) | Receptor UDP RTP de audio, jitter buffer, sincronización A/V y salida PCM vía `winmm.dll` |
+| [`src/win32_window.rs`](src/win32_window.rs) | Ventana frameless Windows 11, doble buffer, filtros HD, rotación, Modo Fantasma y barra flotante |
+| [`src/api.rs`](src/api.rs) | API local HTTP/JSON + exportación de frames BMP para integración desde cualquier lenguaje |
+| [`src/i18n.rs`](src/i18n.rs) | Detección automática de idioma de Windows (ES, EN, PT, FR, DE, IT, JA, ZH) |
+| [`src/config.rs`](src/config.rs) | Guardado y carga automática de preferencias en `umbral.ini` |
+
+---
+
+## Compilación desde código fuente
+
+**Requisitos**: Windows 10/11 + Rust (`cargo`) + Windows SDK (para compilar el ícono en `build.rs`).
 
 ```powershell
+git clone https://github.com/codezxmax/umbral-iphone.git
+cd umbral-iphone
 cargo test
 cargo build --release
 ```
 
-El ejecutable queda en `target\release\umbral-iphone.exe`. Para activar el handshake FairPlay `/fp-setup`, coloca una `fairplay.dll` compatible con [fairplay_abi.h](fairplay_abi.h) junto al ejecutable (o pásala con `--fairplay ruta\a\fairplay.dll`).
+El binario optimizado se genera en `target\release\umbral-iphone.exe`.
 
-## Opciones CLI
+### Opciones de línea de comandos
 
 ```powershell
 umbral-iphone.exe --name "Mi PC" --fairplay fairplay.dll --api-port 7200
 ```
 
+---
+
 ## Licencia y Créditos
 
-Distribuido bajo la licencia **MIT** — Copyright (c) 2026 **codezxmax**.  
-Si utilizas, modificas o distribuyes este proyecto, debes mantener el aviso de derechos de autor y dar crédito a **codezxmax** (ver [LICENSE](LICENSE)).
+Este proyecto está distribuido bajo la licencia **MIT** — Copyright (c) 2026 **codezxmax**.  
+Si utilizas, modificas o distribuyes **Umbral iPhone** (en proyectos personales, comerciales o integraciones en otros lenguajes), debes conservar el aviso de derechos de autor y acreditar a **codezxmax** (consulta [LICENSE](LICENSE)).
