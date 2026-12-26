@@ -1,0 +1,13 @@
+[package]
+name = "umbral-iphone"
+version = "0.1.0"
+edition = "2021"
+description = "Receptor AirPlay Mirroring (estilo UxPlay) en Rust puro (0 dependencias) con ventana nativa de Windows."
+
+# Sin dependencias externas: 100% biblioteca estándar de Rust + FFI a DLLs nativas de Windows.
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1

@@ -1,0 +1,9 @@
+/target/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.obj
+*.res
+umbral.ini
