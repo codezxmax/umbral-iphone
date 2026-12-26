@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="assets/umbral-logo.png" width="112" alt="Umbral iPhone Logo" />
+
 # Umbral iPhone
 
 **Receptor inalámbrico AirPlay Mirroring (*"Duplicar pantalla"*) para Windows, construido desde cero en Rust puro — sin librerías externas.**
