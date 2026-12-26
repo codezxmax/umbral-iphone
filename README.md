@@ -2,6 +2,10 @@
 
 Receptor inalámbrico **AirPlay Mirroring ("Duplicar pantalla")** para Windows construido desde cero en **Rust puro (0 dependencias externas en `Cargo.toml`)**, con ventana nativa sin bordes de Windows 11, video 4K UHD, audio sincronizado y API local HTTP/JSON para conectarlo desde cualquier lenguaje de programación.
 
+## Descarga directa
+
+Si solo quieres usar la aplicación sin compilar, descarga `umbral-iphone.exe` o el `.zip` desde [**Releases**](https://github.com/codezxmax/umbral-iphone/releases/latest) *(se actualiza automáticamente con cada cambio en `main`)*.
+
 ## Características principales
 
 - **0 crates externos**: 100% biblioteca estándar de Rust + FFI directo a DLLs nativas de Windows (`user32`, `gdi32`, `dwmapi`, `ole32`, `mfplat`, `winmm`, `ws2_32`).

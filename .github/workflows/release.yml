@@ -1,0 +1,69 @@
+name: Build & Auto-Update Release
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run unit tests
+        run: cargo test
+
+      - name: Build release executable
+        run: cargo build --release
+
+      - name: Package Windows ZIP
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target\release\umbral-iphone.exe dist\
+          Copy-Item README.md, API.md, fairplay_abi.h, LICENSE dist\
+          Compress-Archive -Path dist\* -DestinationPath Umbral-iPhone-Windows-x64.zip -Force
+
+      - name: Create or update GitHub Release (latest)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $shortSha = $env:GITHUB_SHA.Substring(0, 7)
+          $notes = @"
+          Compilación automática de **Umbral iPhone** para Windows x64 (commit ``$shortSha``).
+
+          ### Descarga rápida
+          - **`umbral-iphone.exe`**: ejecutable directo (sin ventana CMD, con ícono propio).
+          - **`Umbral-iPhone-Windows-x64.zip`**: incluye el ejecutable + `API.md` + `fairplay_abi.h` + `LICENSE`.
+
+          > Para completar el handshake FairPlay `/fp-setup`, coloca tu `fairplay.dll` compatible con `fairplay_abi.h` junto a `umbral-iphone.exe`.
+          "@
+
+          $exists = $true
+          try {
+            gh release view latest | Out-Null
+          } catch {
+            $exists = $false
+          }
+
+          if ($exists) {
+            git tag -f latest
+            git push -f origin latest
+            gh release edit latest --title "Umbral iPhone — Latest ($shortSha)" --notes $notes --latest
+            gh release upload latest target\release\umbral-iphone.exe Umbral-iPhone-Windows-x64.zip --clobber
+          } else {
+            gh release create latest target\release\umbral-iphone.exe Umbral-iPhone-Windows-x64.zip `
+              --title "Umbral iPhone — Latest ($shortSha)" `
+              --notes $notes `
+              --latest
+          }

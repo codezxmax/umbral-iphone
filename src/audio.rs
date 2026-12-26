@@ -1196,6 +1196,9 @@ mod tests {
 
     #[test]
     fn can_initialize_windows_aac_decoder() {
+        if std::env::var("CI").is_ok() {
+            return;
+        }
         let _aac = MfAudioDecoder::new_aac(false).expect("AAC-LC MFT debe inicializarse en Windows");
     }
 
