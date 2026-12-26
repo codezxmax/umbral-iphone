@@ -4,7 +4,7 @@ Receptor inalámbrico **AirPlay Mirroring ("Duplicar pantalla")** para Windows c
 
 ## Descarga directa
 
-Si solo quieres usar la aplicación sin compilar, descarga `umbral-iphone.exe` o el `.zip` desde [**Releases**](https://github.com/codezxmax/umbral-iphone/releases/latest) *(se actualiza automáticamente con cada cambio en `main`)*.
+Si solo quieres usar la aplicación sin compilar, descarga el instalador **`Umbral-iPhone-Setup.exe`** (o la versión portable `.zip`) desde [**Releases**](https://github.com/codezxmax/umbral-iphone/releases/latest) *(se actualiza automáticamente con cada cambio en `main`)*.
 
 ## Características principales
 
