@@ -54,7 +54,6 @@ jobs:
           ### Descarga rápida
           - **`Umbral-iPhone-Setup.exe`** *(Recomendado)*: instalador oficial para Windows (acceso directo en Escritorio, Menú Inicio, desinstalador y reglas automáticas de Firewall).
           - **`Umbral-iPhone-Windows-x64.zip`**: versión portable (ejecutable + `API.md` + `fairplay_abi.h` + `LICENSE`).
-          - **`umbral-iphone.exe`**: ejecutable directo sin ventana CMD.
 
           > **Nota sobre AirPlay FairPlay**: este repositorio público contiene únicamente código original bajo licencia MIT. Para completar el handshake `/fp-setup` de iOS, coloca tu `fairplay.dll` compatible con `fairplay_abi.h` en la carpeta de instalación (junto a `umbral-iphone.exe`).
           '@
@@ -65,9 +64,9 @@ jobs:
             git tag -f latest
             git push -f origin latest
             gh release edit latest --title "Umbral iPhone — Latest ($shortSha)" --notes $notes --latest
-            gh release upload latest dist_setup\Umbral-iPhone-Setup.exe Umbral-iPhone-Windows-x64.zip target\release\umbral-iphone.exe --clobber
+            gh release upload latest dist_setup\Umbral-iPhone-Setup.exe Umbral-iPhone-Windows-x64.zip --clobber
           } else {
-            gh release create latest dist_setup\Umbral-iPhone-Setup.exe Umbral-iPhone-Windows-x64.zip target\release\umbral-iphone.exe `
+            gh release create latest dist_setup\Umbral-iPhone-Setup.exe Umbral-iPhone-Windows-x64.zip `
               --title "Umbral iPhone — Latest ($shortSha)" `
               --notes $notes `
               --latest
