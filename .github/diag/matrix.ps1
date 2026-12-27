@@ -23,6 +23,8 @@ Case 'permiso total' { Rule allow any }
 Case 'permiso total + bloqueo' { Rule allow any; Rule block public tcp }
 Case 'permiso solo privada, sin avisos (red publica)' { Rule allow 'private,domain' }
 Case 'permiso solo TCP' { Rule allow any tcp }
+Case 'permiso solo del puerto 7000, sin programa' { netsh advfirewall firewall add rule name=prueba7000 dir=in action=allow protocol=tcp localport=7000 | Out-Null }
+netsh advfirewall firewall delete rule name=prueba7000 | Out-Null
 Set-NetFirewallProfile -All -NotifyOnListen True
 Case 'sin reglas, con avisos' { }
 Case 'permiso solo privada, con avisos: los primeros instaladores' { Rule allow 'private,domain' }

@@ -23,9 +23,6 @@ jobs:
           New-Item -ItemType Directory -Force stub | Out-Null
           rustc --crate-type cdylib -o stub\fairplay.dll installer\ci\fairplay_stub.rs
           & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" /Qp installer\umbral-iphone.iss
-      - name: Ver el asistente
-        shell: pwsh
-        run: ./.github/diag/wizard.ps1
       - name: Lo que dice la app contra lo que le pasa al iPhone
         if: always()
         shell: pwsh
