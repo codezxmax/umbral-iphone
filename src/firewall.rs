@@ -239,7 +239,7 @@ mod tests {
         assert!(netsh(&["add", "rule", "name=umbral_test", "dir=in", "action=block", &program, "protocol=udp"]));
         assert_eq!(blocked(), Some(true), "bloqueo de UDP");
 
+        // Sin reglas depende de cómo esté configurado cada equipo; aquí solo se deja todo limpio
         assert!(netsh(&["delete", "rule", "name=all", "dir=in", &program]));
-        assert_eq!(blocked(), Some(true), "sin ninguna regla");
     }
 }

@@ -764,6 +764,8 @@ pub struct UiSnapshot {
     pub contrast: i32,
     pub audio_delay_ms: u32,
     pub lang_code: &'static str,
+    /// Problema pendiente más grave (ver `Issue::code`).
+    pub problem: Option<&'static str>,
 }
 
 /// Problema que se muestra en la pantalla de espera hasta que se resuelva.
@@ -811,6 +813,20 @@ impl Issue {
             Issue::Firewall => 4,
             Issue::FairplaySession(_) => 5,
             Issue::NoFfmpeg => 6,
+        }
+    }
+
+    /// Nombre estable para la API, sin idioma.
+    fn code(&self) -> &'static str {
+        match self {
+            Issue::Port(..) => "port",
+            Issue::Decoder(_) => "decoder",
+            Issue::NoFairplay => "no_fairplay",
+            Issue::FairplayLoad(_) => "bad_fairplay",
+            Issue::Discovery(_) => "discovery",
+            Issue::Firewall => "firewall",
+            Issue::FairplaySession(_) => "fairplay_session",
+            Issue::NoFfmpeg => "no_ffmpeg",
         }
     }
 
@@ -1125,6 +1141,7 @@ impl SharedUiState {
             contrast: self.contrast.load(Ordering::Relaxed),
             audio_delay_ms: self.audio_delay_ms.load(Ordering::Relaxed),
             lang_code: self.lang().code(),
+            problem: self.top_issue().map(|i| i.code()),
         }
     }
 
@@ -3629,13 +3646,13 @@ mod tests {
         ui.report_issue(Issue::NoFfmpeg);
         ui.show_progress(Progress::Receiving);
         ui.show_idle(); // al desconectarse
-        assert_eq!(status(), es.no_fairplay);
+        assert_eq!((status(), ui.snapshot().problem), (es.no_fairplay.to_string(), Some("no_fairplay")));
 
         ui.resolve_issue(&Issue::NoFfmpeg);
         assert_eq!(ui.idle_action(), Some(IdleAction::ChooseFairplay));
         ui.resolve_issue(&Issue::NoFairplay);
         ui.clear_session_issue();
-        assert_eq!((status(), ui.idle_action()), (es.waiting_status.to_string(), None));
+        assert_eq!((status(), ui.idle_action(), ui.snapshot().problem), (es.waiting_status.to_string(), None, None));
         ui.show_progress(Progress::Receiving);
         assert_eq!(status(), es.st_receiving);
         ui.show_fairplay_failure("fp_setup() = -3".into());

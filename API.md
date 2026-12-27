@@ -33,6 +33,9 @@ Cualquier programa en **Python, JavaScript/Node.js, C#, Go, Java, C++, PowerShel
 
 La respuesta llega cuando los cambios ya se aplicaron: `status` trae el estado nuevo. Un parámetro desconocido o con un valor no válido (por ejemplo `pin=off`) se ignora y no suma en `applied`.
 
+### Campo `problem` de `/api/status`
+Dice qué impide usar la app, o `null` si todo está en orden: `port` (el puerto 7000 está ocupado), `decoder`, `no_fairplay`, `bad_fairplay`, `discovery` (no se pudo anunciar en la red), `firewall` (Windows bloquea al iPhone), `fairplay_session` o `no_ffmpeg` (sin sonido).
+
 ### Quién puede usar la API
 - **Programas de este PC** (Python, C#, Go, curl, PowerShell...): sin restricciones.
 - **Páginas web servidas desde este PC** (`http://localhost:...` o `http://127.0.0.1:...`): permitidas, con CORS.

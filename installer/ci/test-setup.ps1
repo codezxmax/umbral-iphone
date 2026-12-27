@@ -39,6 +39,17 @@ function Start-App {
   throw 'La app instalada no arrancó'
 }
 
+# Espera a que la app informe ese problema (o ninguno, con $null)
+function Wait-Problem($expected) {
+  foreach ($i in 1..50) {
+    $script:problem = (Invoke-RestMethod http://127.0.0.1:7200/api/status).problem
+    if ($script:problem -eq $expected) { return $true }
+    Start-Sleep -Milliseconds 100
+  }
+  Write-Host "       (la app informa: $($script:problem))"
+  $false
+}
+
 function Stop-App {
   Invoke-RestMethod 'http://127.0.0.1:7200/api/cmd?close=1' | Out-Null
   if (!$script:app.WaitForExit(10000)) { $script:app.Kill(); throw 'La app no cerró en 10 s' }
@@ -62,17 +73,20 @@ $rules = Get-Rules
 Assert ($rules.Count -eq 1 -and $rules[0].Action -eq 'Allow' -and $rules[0].Profile -eq 'Any') 'quita los bloqueos y deja solo el permiso'
 
 Start-App
+Assert (Wait-Problem $null) 'la app no ve ningún problema'
 Assert (Test-FromPhone) 'el iPhone logra entrar desde otra máquina'
 Stop-App
 
 # Que la comprobación anterior de verdad detecte un bloqueo
 New-NetFirewallRule -DisplayName 'umbral-iphone.exe' -Direction Inbound -Action Block -Profile Any -Program $exe | Out-Null
 Start-App
-Assert (!(Test-FromPhone)) 'con un bloqueo no entra (así fallaba)'
+Assert (Wait-Problem 'firewall') 'la app avisa si Windows la bloquea'
+Assert (!(Test-FromPhone)) 'y es cierto: el iPhone no entra (así fallaba)'
 
 # Lo que ejecuta el botón "Permitir en el Firewall", con la app abierta
 $fix = Start-Process $exe -ArgumentList '--allow-firewall' -PassThru -Wait
-Assert ($fix.ExitCode -eq 0 -and (Test-FromPhone)) 'el botón de la app lo corrige sin reiniciarla'
+Assert ($fix.ExitCode -eq 0 -and (Wait-Problem $null)) 'el botón de la app lo corrige sin reiniciarla'
+Assert (Test-FromPhone) 'y el iPhone vuelve a entrar'
 Stop-App
 New-NetFirewallRule -DisplayName 'umbral-iphone.exe' -Direction Inbound -Action Block -Profile Any -Program $exe | Out-Null
 

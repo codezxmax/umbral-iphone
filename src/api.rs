@@ -281,7 +281,7 @@ fn build_status_json(ui: &SharedUiState) -> String {
     let ip = ui.local_ip().map(|ip| ip.to_string()).unwrap_or_default();
     let snap = ui.snapshot();
     format!(
-        "{{\"connected\":{},\"width\":{},\"height\":{},\"fps\":{},\"volume\":{},\"muted\":{},\"always_on_top\":{},\"ghost\":{},\"opacity\":{},\"rotation\":{},\"mirror\":{},\"sharpen\":{},\"brightness\":{},\"contrast\":{},\"audio_delay_ms\":{},\"lang\":\"{}\",\"airplay_name\":\"{}\",\"ip\":\"{}\"}}",
+        "{{\"connected\":{},\"width\":{},\"height\":{},\"fps\":{},\"volume\":{},\"muted\":{},\"always_on_top\":{},\"ghost\":{},\"opacity\":{},\"rotation\":{},\"mirror\":{},\"sharpen\":{},\"brightness\":{},\"contrast\":{},\"audio_delay_ms\":{},\"lang\":\"{}\",\"airplay_name\":\"{}\",\"ip\":\"{}\",\"problem\":{}}}",
         snap.connected,
         snap.width,
         snap.height,
@@ -300,6 +300,7 @@ fn build_status_json(ui: &SharedUiState) -> String {
         snap.lang_code,
         json_escape(&ui.service_name()),
         ip,
+        snap.problem.map_or("null".to_string(), |p| format!("\"{}\"", p)),
     )
 }
 
