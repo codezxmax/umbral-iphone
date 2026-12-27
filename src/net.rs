@@ -300,6 +300,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "abre puertos de red: corre en el CI con --include-ignored"]
     fn busy_port_falls_back_to_a_free_one() {
         let (a, pa) = bind_tcp_or_any(0).unwrap();
         let (_b, pb) = bind_tcp_or_any(pa).unwrap();

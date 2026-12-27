@@ -1,7 +1,7 @@
 //! Servidor AirPlay RTSP/HTTP (puerto 7000) y receptor de video Mirroring H.264 (puerto 7100)
 //! implementados desde cero en Rust puro (0 crates).
 
-use crate::audio::{self, AudioControls, AudioIssue};
+use crate::audio::{self, AudioControls, AudioIssue, AudioSockets};
 use crate::bplist::{self, Plist};
 use crate::crypto::{
     ed25519_verify, random_bytes_32, sha512, x25519, x25519_base, Aes128Cbc, Aes128Ctr,
@@ -109,6 +109,8 @@ struct MediaStreams {
     video_port: u16,
     audio_sock: Arc<UdpSocket>,
     audio_port: u16,
+    audio_control: Arc<UdpSocket>,
+    audio_control_port: u16,
     video: Option<MediaThread>,
     audio: Option<MediaThread>,
     /// Hilo de audio ya detenido que quizá aún está cerrando ffmpeg.
@@ -120,14 +122,20 @@ impl MediaStreams {
     fn open(video_port: u16) -> io::Result<Self> {
         let (video_listener, vport) = net::bind_tcp_or_any(video_port)?;
         let (audio_sock, aport) = net::bind_udp_or_any(AUDIO_DATA_PORT)?;
-        if vport != video_port || aport != AUDIO_DATA_PORT {
-            println!("[AirPlay] Puertos alternativos: video TCP {}, audio UDP {}", vport, aport);
+        let (audio_control, cport) = net::bind_udp_or_any(AUDIO_CTRL_PORT)?;
+        if (vport, aport, cport) != (video_port, AUDIO_DATA_PORT, AUDIO_CTRL_PORT) {
+            println!(
+                "[AirPlay] Puertos alternativos: video TCP {}, audio UDP {}, control de audio UDP {}",
+                vport, aport, cport
+            );
         }
         Ok(Self {
             video_listener: Arc::new(video_listener),
             video_port: vport,
             audio_sock: Arc::new(audio_sock),
             audio_port: aport,
+            audio_control: Arc::new(audio_control),
+            audio_control_port: cport,
             video: None,
             audio: None,
             retiring_audio: None,
@@ -154,6 +162,19 @@ impl MediaStreams {
         if let Some(t) = self.audio.take() {
             t.active.store(false, Ordering::Relaxed);
             self.retiring_audio = Some(t.handle);
+        }
+    }
+
+    /// Descarta paquetes rezagados del audio anterior: van con otra clave y sonarían a ruido.
+    fn discard_old_audio(&self) {
+        let mut scrap = [0u8; 2048];
+        for sock in [&self.audio_sock, &self.audio_control] {
+            for _ in 0..10_000 {
+                match sock.recv(&mut scrap) {
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    _ => {}
+                }
+            }
         }
     }
 
@@ -525,7 +546,7 @@ fn handle_control_connection(
             },
             ("SETUP", _) => {
                 let resp_plist =
-                    handle_setup(&req.body, ctx, fairplay, &mut session, media, &activity);
+                    handle_setup(&req.body, peer, ctx, fairplay, &mut session, media, &activity);
                 let body = bplist::encode(&resp_plist);
                 write_response(
                     &mut write_stream,
@@ -783,6 +804,7 @@ fn handle_pair_verify(
 
 fn handle_setup(
     body: &[u8],
+    peer: SocketAddr,
     ctx: &ServerCtx,
     fairplay: &mut dyn FairPlayProvider,
     session: &mut SessionState,
@@ -895,14 +917,19 @@ fn handle_setup(
 
                     media.stop_audio();
                     let previous = media.retiring_audio.take();
-                    // Paquetes rezagados del stream anterior: van con otra clave, sonarían a ruido
-                    let mut scrap = [0u8; 2048];
-                    for _ in 0..10_000 {
-                        match media.audio_sock.recv(&mut scrap) {
-                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                            _ => {}
-                        }
-                    }
+                    media.discard_old_audio();
+
+                    let phone_control = sd
+                        .get("controlPort")
+                        .and_then(|v| v.as_i64())
+                        .and_then(|p| u16::try_from(p).ok())
+                        .filter(|&p| p != 0)
+                        .map(|p| SocketAddr::new(peer.ip(), p));
+                    let socks = AudioSockets {
+                        data: media.audio_sock.clone(),
+                        control: media.audio_control.clone(),
+                        phone_control,
+                    };
 
                     let active = Arc::new(AtomicBool::new(true));
                     let ctl = AudioControls {
@@ -914,7 +941,6 @@ fn handle_setup(
                         session_active: active.clone(),
                         app_running: running.clone(),
                     };
-                    let sock = media.audio_sock.clone();
                     let activity = activity.clone();
                     let cb = on_event.clone();
                     let handle = std::thread::spawn(move || {
@@ -922,7 +948,7 @@ fn handle_setup(
                             let _ = h.join();
                         }
                         if let Err(issue) =
-                            audio::run_audio_receiver(&sock, ct, spf, cipher, ctl, &activity)
+                            audio::run_audio_receiver(socks, ct, spf, cipher, ctl, &activity)
                         {
                             cb(AirPlayEvent::AudioUnavailable(issue));
                         }
@@ -932,7 +958,7 @@ fn handle_setup(
                     res_streams.push(Plist::dict(&[
                         ("type", Plist::Int(STREAM_AUDIO)),
                         ("dataPort", Plist::Int(media.audio_port as i64)),
-                        ("controlPort", Plist::Int(AUDIO_CTRL_PORT as i64)),
+                        ("controlPort", Plist::Int(media.audio_control_port as i64)),
                     ]));
                 }
             }
@@ -1128,6 +1154,271 @@ fn avcc_to_annex_b_with_sps(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc;
+
+    fn first16(hash: [u8; 64]) -> [u8; 16] {
+        hash[..16].try_into().unwrap()
+    }
+
+    /// Proveedor de prueba: la clave AES son los primeros 16 bytes de `ekey`.
+    struct StubFairPlay;
+
+    impl FairPlayProvider for StubFairPlay {
+        fn setup_stage(&mut self, _request: &[u8]) -> Result<Vec<u8>, String> {
+            Ok(vec![0; 32])
+        }
+        fn decrypt_ekey(&self, ekey: &[u8]) -> Result<[u8; 16], String> {
+            ekey[..16].try_into().map_err(|_| "ekey".to_string())
+        }
+        fn reset(&mut self) {}
+    }
+
+    /// Servidor AirPlay real en un puerto libre; lo que ocurre se lee por `events`.
+    struct TestServer {
+        port: u16,
+        running: Arc<AtomicBool>,
+        events: mpsc::Receiver<AirPlayEvent>,
+        thread: Option<JoinHandle<()>>,
+    }
+
+    impl TestServer {
+        fn start() -> Self {
+            let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+            let cfg = AirPlayConfig {
+                service_name: Arc::new(Mutex::new("Prueba".into())),
+                control_port: port,
+                video_port: 0,
+                mac_colon: "02:00:00:00:00:01".into(),
+                pi_uuid: "prueba".into(),
+                keypair: Ed25519Keypair::from_seed([7; 32]),
+                audio_delay_ms: Arc::new(AtomicU32::new(85)),
+                local_volume_pct: Arc::new(AtomicU32::new(100)),
+                muted: Arc::new(AtomicBool::new(false)),
+            };
+            let running = Arc::new(AtomicBool::new(true));
+            let (tx, events) = mpsc::channel();
+            let tx = Mutex::new(tx);
+            let on_event: EventSink = Arc::new(move |e| {
+                let _ = tx.lock().unwrap().send(e);
+            });
+            let flag = running.clone();
+            let thread = std::thread::spawn(move || {
+                run_airplay_server(Arc::new(cfg), Box::new(StubFairPlay), flag, on_event).unwrap();
+            });
+            Self { port, running, events, thread: Some(thread) }
+        }
+
+        fn next_event(&self) -> AirPlayEvent {
+            self.events.recv_timeout(Duration::from_secs(10)).expect("se esperaba un evento")
+        }
+
+        /// El siguiente evento debe ser un cuadro de video; devuelve su contenido.
+        fn next_frame(&self) -> (Vec<u8>, bool) {
+            match self.next_event() {
+                AirPlayEvent::H264Frame { annex_b, is_keyframe, .. } => (annex_b, is_keyframe),
+                other => panic!("se esperaba un cuadro y llegó {:?}", other),
+            }
+        }
+    }
+
+    impl Drop for TestServer {
+        fn drop(&mut self) {
+            self.running.store(false, Ordering::Relaxed);
+            if let Some(Err(e)) = self.thread.take().map(|t| t.join()) {
+                if !std::thread::panicking() {
+                    std::panic::resume_unwind(e);
+                }
+            }
+        }
+    }
+
+    /// iPhone simulado: habla el protocolo real, cifrado incluido.
+    struct FakePhone {
+        sock: TcpStream,
+        replies: RequestParser,
+        stream_key: [u8; 16],
+    }
+
+    struct FakeVideo {
+        sock: TcpStream,
+        cipher: Aes128Ctr,
+    }
+
+    impl FakePhone {
+        fn connect(server: &TestServer) -> Self {
+            let sock = TcpStream::connect(("127.0.0.1", server.port)).unwrap();
+            sock.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            Self { sock, replies: RequestParser::default(), stream_key: [0; 16] }
+        }
+
+        /// Envía una petición y devuelve el cuerpo de la respuesta, o `None` si cerraron la conexión.
+        fn request(&mut self, method: &str, path: &str, body: &[u8]) -> Option<Vec<u8>> {
+            let head = format!("{} {} RTSP/1.0\r\nCSeq: 1\r\nContent-Length: {}\r\n\r\n", method, path, body.len());
+            self.sock.write_all(&[head.as_bytes(), body].concat()).ok()?;
+            let mut buf = [0u8; 4096];
+            loop {
+                if let Some(reply) = self.replies.next().unwrap() {
+                    // "RTSP/1.0 200 OK": el código ocupa el lugar de la ruta
+                    assert_eq!(reply.path, "200", "{} {}", method, path);
+                    return Some(reply.body);
+                }
+                match self.sock.read(&mut buf) {
+                    Ok(n) if n > 0 => self.replies.feed(&buf[..n]),
+                    _ => return None,
+                }
+            }
+        }
+
+        fn setup(&mut self, entries: &[(&str, Plist)]) -> Plist {
+            let reply = self.request("SETUP", "/1", &bplist::encode(&Plist::dict(entries))).unwrap();
+            bplist::decode(&reply).unwrap()
+        }
+
+        /// Verificación mutua (X25519 + Ed25519) y entrega de la clave del stream.
+        fn pair(&mut self) {
+            let server_id: [u8; 32] = self.request("POST", "/pair-setup", &[0; 32]).unwrap().try_into().unwrap();
+            let identity = Ed25519Keypair::from_seed(random_bytes_32());
+            let secret = random_bytes_32();
+            let public = x25519_base(&secret);
+
+            let hello = [&[1, 0, 0, 0][..], &public, &identity.public].concat();
+            let reply = self.request("POST", "/pair-verify", &hello).unwrap();
+            let server_public: [u8; 32] = reply[..32].try_into().unwrap();
+            let shared = x25519(&secret, &server_public);
+            let mut cipher = Aes128Ctr::new(
+                &first16(sha512(&[b"Pair-Verify-AES-Key", &shared])),
+                &first16(sha512(&[b"Pair-Verify-AES-IV", &shared])),
+            );
+            let mut signature: [u8; 64] = reply[32..].try_into().unwrap();
+            cipher.apply_keystream(&mut signature);
+            assert!(ed25519_verify(&server_id, &[server_public, public].concat(), &signature));
+
+            let mut signature = identity.sign(&[public, server_public].concat());
+            cipher.apply_keystream(&mut signature);
+            self.request("POST", "/pair-verify", &[&[0; 4][..], &signature].concat()).unwrap();
+
+            let ekey: Vec<u8> = (0..72).collect();
+            self.stream_key = first16(sha512(&[&ekey[..16], &shared]));
+            self.setup(&[("ekey", Plist::Data(ekey)), ("eiv", Plist::Data(vec![9; 16]))]);
+        }
+
+        /// Pide un stream de video y conecta al instante: el puerto ya tiene que estar abierto.
+        fn open_video(&mut self, id: i64) -> FakeVideo {
+            let stream = Plist::dict(&[("type", Plist::Int(STREAM_VIDEO)), ("streamConnectionID", Plist::Int(id))]);
+            let reply = self.setup(&[("streams", Plist::Array(vec![stream]))]);
+            let streams = reply.as_dict().unwrap()["streams"].as_array().unwrap();
+            let port = streams[0].as_dict().unwrap()["dataPort"].as_i64().unwrap() as u16;
+            // El identificador se escribe sin signo al derivar la clave
+            let label = |name: &str| first16(sha512(&[format!("{}{}", name, id as u64).as_bytes(), &self.stream_key]));
+            FakeVideo {
+                sock: TcpStream::connect(("127.0.0.1", port)).unwrap(),
+                cipher: Aes128Ctr::new(&label("AirPlayStreamKey"), &label("AirPlayStreamIV")),
+            }
+        }
+
+        fn teardown(&mut self, stream: i64) {
+            let stream = Plist::dict(&[("type", Plist::Int(stream))]);
+            let body = bplist::encode(&Plist::dict(&[("streams", Plist::Array(vec![stream]))]));
+            self.request("TEARDOWN", "/1", &body).unwrap();
+        }
+    }
+
+    impl FakeVideo {
+        fn send(&mut self, kind: u8, payload: &[u8]) {
+            let mut header = [0u8; 128];
+            header[..4].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+            header[4] = kind;
+            self.sock.write_all(&[&header[..], payload].concat()).unwrap();
+        }
+
+        /// SPS y PPS de mentira: `[0x67, 1, 2, 3]` y `[0x68, 4]`.
+        fn send_format(&mut self) {
+            self.send(1, &[1, 1, 2, 3, 0xFF, 0xE1, 0, 4, 0x67, 1, 2, 3, 1, 0, 2, 0x68, 4]);
+        }
+
+        fn send_nal(&mut self, nal: &[u8]) {
+            let mut data = [&(nal.len() as u32).to_be_bytes()[..], nal].concat();
+            self.cipher.apply_keystream(&mut data);
+            self.send(0, &data);
+        }
+    }
+
+    const START: [u8; 4] = [0, 0, 0, 1];
+
+    #[test]
+    #[ignore = "abre puertos de red: corre en el CI con --include-ignored"]
+    fn a_session_survives_everything_an_iphone_does() {
+        let server = TestServer::start();
+        std::thread::sleep(Duration::from_millis(200));
+        let mut phone = FakePhone::connect(&server);
+        assert!(matches!(server.next_event(), AirPlayEvent::ClientConnected(_)));
+        phone.pair();
+        assert!(matches!(server.next_event(), AirPlayEvent::PairVerified));
+
+        let mut video = phone.open_video(-5);
+        assert!(matches!(server.next_event(), AirPlayEvent::MirroringStarted { .. }));
+        assert!(matches!(server.next_event(), AirPlayEvent::Flush), "conexión de video nueva");
+        video.send_format();
+        assert!(matches!(server.next_event(), AirPlayEvent::Flush), "formato nuevo");
+        // Largos que no son múltiplo de 16: el cifrado debe seguir alineado entre cuadros
+        let (key, delta) = ([0x65; 37], [0x41; 1003]);
+        video.send_nal(&key);
+        let headers = [&START[..], &[0x67, 1, 2, 3], &START, &[0x68, 4], &START].concat();
+        assert_eq!(server.next_frame(), ([&headers[..], &key].concat(), true));
+        video.send_nal(&delta);
+        assert_eq!(server.next_frame(), ([&START[..], &delta].concat(), false));
+
+        // FLUSH y cierre del audio: el video no se entera
+        phone.request("FLUSH", "/1", b"").unwrap();
+        phone.teardown(STREAM_AUDIO);
+        phone.request("POST", "/feedback", b"").unwrap();
+        video.send_nal(&delta);
+        assert_eq!(server.next_frame(), ([&START[..], &delta].concat(), false));
+
+        // Reiniciar el video sin cortar la sesión: clave nueva, mismo puerto
+        let mut again = phone.open_video(77);
+        assert!(matches!(server.next_event(), AirPlayEvent::MirroringStarted { .. }));
+        assert!(matches!(server.next_event(), AirPlayEvent::Flush));
+        again.send_nal(&key);
+        assert_eq!(server.next_frame(), ([&START[..], &key].concat(), true));
+
+        phone.teardown(STREAM_VIDEO);
+        assert!(matches!(server.next_event(), AirPlayEvent::MirroringStopped));
+        phone.request("TEARDOWN", "/1", b"").unwrap();
+        assert!(matches!(server.next_event(), AirPlayEvent::ClientDisconnected));
+
+        // Mensajes sin sentido: esa conexión se cierra o se ignora, pero el servidor sigue atendiendo
+        let huge = [&b"bplist00\x4F\x13"[..], &[0xFF; 8], &[8, 0, 0, 0, 0, 0, 0, 1, 1], &1u64.to_be_bytes(), &0u64.to_be_bytes(), &18u64.to_be_bytes()].concat();
+        for bad in [&huge[..], &[0xFF; 300], b"bplist00"] {
+            let _ = FakePhone::connect(&server).request("SETUP", "/1", bad);
+        }
+        let mut noise = FakePhone::connect(&server);
+        let _ = noise.sock.write_all(&[0xFF; 100_000]);
+        drop(noise);
+        assert!(FakePhone::connect(&server).request("GET", "/info", b"").is_some());
+    }
+
+    #[test]
+    #[ignore = "abre puertos de red: corre en el CI con --include-ignored"]
+    fn a_phone_that_lost_wifi_can_reconnect() {
+        let server = TestServer::start();
+        std::thread::sleep(Duration::from_millis(200));
+        let mut lost = FakePhone::connect(&server);
+        lost.pair();
+        let _video = lost.open_video(1);
+
+        // Mientras da señales de vida, otra conexión no le quita el turno
+        let mut back = FakePhone::connect(&server);
+        let alive_until = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < alive_until {
+            assert!(lost.request("POST", "/feedback", b"").is_some(), "se cortó una sesión sana");
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        // Desde aquí calla sin cerrar, como al perder el Wi-Fi
+        let start = Instant::now();
+        assert!(back.request("GET", "/info", b"").is_some(), "la reconexión no fue atendida");
+        assert!(start.elapsed() < Duration::from_secs(6), "tardó {:?}", start.elapsed());
+    }
 
     #[test]
     fn requests_survive_any_fragmentation() {
