@@ -16,6 +16,12 @@ jobs:
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Diagnóstico H.264 (temporal)
+        shell: pwsh
+        run: |
+          $env:DIAG_H264 = '1'
+          cargo test --release zz_diag -- --nocapture
+
       - name: Run all tests (también los que abren una ventana y puertos locales)
         run: cargo test -- --include-ignored --show-output
 

@@ -1038,6 +1038,148 @@ mod tests {
         assert_quadrants(&frames[0], &CLIP_COLORS[3]);
     }
 
+    // DIAG-INICIO (temporal)
+    unsafe fn diag_attempt(dec: &H264Decoder) -> HResult {
+        let mut info = MftOutputStreamInfo { dw_flags: 0, cb_size: 0, cb_alignment: 0 };
+        mft_get_output_stream_info(dec.mft, 0, &mut info);
+        let mut sample = null_mut();
+        if info.dw_flags & 0x300 == 0 {
+            sample = create_empty_sample(info.cb_size.max(1024 * 1024)).unwrap();
+        }
+        let mut out = MftOutputDataBuffer { dw_stream_id: 0, p_sample: sample, dw_status: 0, p_events: null_mut() };
+        let mut status = 0;
+        let hr = mft_process_output(dec.mft, 0, 1, &mut out, &mut status);
+        com_release(out.p_events);
+        com_release(out.p_sample);
+        hr
+    }
+
+    unsafe fn diag(name: &str, clip: &[u8], low: bool, threads: Option<u32>, load: bool, pace_ms: u64) {
+        use std::time::{Duration, Instant};
+        CoInitializeEx(null_mut(), 0);
+        MFStartup(MF_VERSION, 1);
+        let mut mft = null_mut();
+        CoCreateInstance(&CLSID_CMS_H264_DECODER_MFT, null_mut(), 1, &IID_IMF_TRANSFORM, &mut mft);
+        let threads_key = Guid { data1: 0x9561C3E8, data2: 0xEA9E, data3: 0x4435, data4: [0x9B, 0x1E, 0xA9, 0x3E, 0x69, 0x18, 0x94, 0xD8] };
+        let mut a = null_mut();
+        mft_get_attributes(mft, &mut a);
+        let h1 = if low { attrs_set_uint32(a, &CODECAPI_AV_LOW_LATENCY_MODE, 1) } else { 1 };
+        let h2 = threads.map_or(1, |t| attrs_set_uint32(a, &threads_key, t));
+        let (mut v1, mut v2) = (99, 99);
+        attrs_get_uint32(a, &CODECAPI_AV_LOW_LATENCY_MODE, &mut v1);
+        attrs_get_uint32(a, &threads_key, &mut v2);
+        let mut t = null_mut();
+        MFCreateMediaType(&mut t);
+        attrs_set_guid(t, &MF_MT_MAJOR_TYPE, &MF_MEDIA_TYPE_VIDEO);
+        attrs_set_guid(t, &MF_MT_SUBTYPE, &MF_VIDEO_FORMAT_H264);
+        mft_set_input_type(mft, 0, t, 0);
+        let mut dec = H264Decoder {
+            mft, coded_width: 0, coded_height: 0, display_width: 0, display_height: 0, stride: 0,
+            pixel_format: PixelFormat::Nv12, com_inited: true, mf_started: true, spare: Vec::new(),
+        };
+        dec.configure_output_type().unwrap();
+        mft_process_message(mft, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
+        mft_process_message(mft, MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+
+        let units = access_units(clip);
+        let (mut now, mut late, mut never, mut extra) = (0, 0, 0, 0);
+        let (mut delays, mut inputs, mut trace) = (Vec::new(), Vec::new(), String::new());
+        let start = Instant::now();
+        for (i, u) in units.iter().enumerate() {
+            let due = Duration::from_millis(pace_ms * i as u64);
+            while start.elapsed() < due {
+                std::thread::sleep(Duration::from_micros(300));
+            }
+            let s = create_input_sample(u, i as u32 * 16).unwrap();
+            let t = Instant::now();
+            let hi = mft_process_input(mft, 0, s, 0);
+            com_release(s);
+            inputs.push(t.elapsed().as_secs_f64() * 1e3);
+            if hi != 0 {
+                trace += &format!("[{} in {:08X}]", i, hi);
+            }
+            let (mut tries, mut got) = (0, 0);
+            loop {
+                let hr = diag_attempt(&dec);
+                if hr == 0 {
+                    got += 1;
+                    if got > 1 {
+                        extra += 1;
+                    } else {
+                        if tries == 0 { now += 1 } else { late += 1 }
+                        delays.push(t.elapsed().as_secs_f64() * 1e3);
+                    }
+                } else if hr == MF_E_TRANSFORM_STREAM_CHANGE {
+                    trace += &format!("[{} cambio]", i);
+                    dec.configure_output_type().unwrap();
+                } else if hr == MF_E_TRANSFORM_NEED_MORE_INPUT {
+                    if got > 0 {
+                        break;
+                    }
+                    if t.elapsed() > Duration::from_millis(40) {
+                        never += 1;
+                        trace += &format!("[{} nunca]", i);
+                        break;
+                    }
+                    tries += 1;
+                    std::thread::sleep(Duration::from_micros(200));
+                } else {
+                    trace += &format!("[{} out {:08X}]", i, hr);
+                    break;
+                }
+            }
+            if tries > 0 && got > 0 {
+                trace += &format!("[{} tarde {} intentos {:.1}ms]", i, tries, t.elapsed().as_secs_f64() * 1e3);
+            }
+        }
+        let pct = |v: &mut Vec<f64>, q: f64| { v.sort_by(f64::total_cmp); v.get(((v.len() as f64 - 1.0) * q) as usize).copied().unwrap_or(-1.0) };
+        println!(
+            "DIAG {:<16} baja={}({:X}->{}) hilos={:?}({:X}->{}) carga={} | {} paquetes: al instante {}, tarde {}, nunca {}, extra {} | salida ms p50 {:.1} p95 {:.1} max {:.1} | entrada ms p50 {:.1} max {:.1} | {}",
+            name, low, h1, v1, threads, h2, v2, load, units.len(), now, late, never, extra,
+            pct(&mut delays, 0.5), pct(&mut delays, 0.95), pct(&mut delays, 1.0), pct(&mut inputs, 0.5), pct(&mut inputs, 1.0),
+            trace.chars().take(260).collect::<String>()
+        );
+        com_release(a);
+    }
+
+    #[test]
+    fn zz_diag_h264() {
+        if std::env::var("DIAG_H264").is_err() {
+            return;
+        }
+        let cores = std::thread::available_parallelism().unwrap().get();
+        println!("DIAG nucleos {}", cores);
+        let clips: [(&str, &[u8]); 4] = [
+            ("chico", include_bytes!("testdata/quadrants.h264")),
+            ("chico sin VUI", include_bytes!("testdata/diag_small_novui.h264")),
+            ("grande", include_bytes!("testdata/diag_big.h264")),
+            ("grande sin VUI", include_bytes!("testdata/diag_big_novui.h264")),
+        ];
+        for load in [false, true] {
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let busy: Vec<_> = (0..if load { cores } else { 0 })
+                .map(|_| {
+                    let stop = stop.clone();
+                    std::thread::spawn(move || {
+                        while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                            std::hint::spin_loop();
+                        }
+                    })
+                })
+                .collect();
+            for (name, clip) in clips {
+                for (low, threads) in [(true, None), (true, Some(1)), (true, Some(2)), (false, None)] {
+                    for _ in 0..2 {
+                        unsafe { diag(name, clip, low, threads, load, 16) };
+                    }
+                }
+            }
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            busy.into_iter().for_each(|b| b.join().unwrap());
+        }
+    }
+    // DIAG-FIN
+
     #[test]
     fn fast_nv12_conversion_matches_reference_exactly() {
         // Todas las combinaciones de Y con una rejilla fina de U/V, incluidos los extremos
