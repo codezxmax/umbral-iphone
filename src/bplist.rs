@@ -90,8 +90,9 @@ pub fn decode(data: &[u8]) -> Result<Plist, String> {
     let table_bytes = num_objects
         .checked_mul(offset_int_size)
         .ok_or("bplist00: overflow en tabla de offsets")?;
-    if offset_table_offset + table_bytes > data.len() - 32 {
-        return Err("bplist00: tabla de offsets fuera de rango".into());
+    match offset_table_offset.checked_add(table_bytes) {
+        Some(end) if end <= data.len() - 32 => {}
+        _ => return Err("bplist00: tabla de offsets fuera de rango".into()),
     }
 
     let mut offsets = Vec::with_capacity(num_objects);
@@ -100,7 +101,19 @@ pub fn decode(data: &[u8]) -> Result<Plist, String> {
         offsets.push(read_be_uint(&data[pos..pos + offset_int_size]) as usize);
     }
 
-    decode_object(data, &offsets, object_ref_size, top_object, 0)
+    let mut budget = MAX_DECODED_OBJECTS;
+    decode_object(data, &offsets, object_ref_size, top_object, 0, &mut budget)
+}
+
+/// Tope de objetos por mensaje. Un plist puede referenciar el mismo objeto muchas veces: sin tope,
+/// unos pocos bytes maliciosos se expandirían hasta agotar la memoria. AirPlay usa unas decenas.
+const MAX_DECODED_OBJECTS: usize = 20_000;
+
+/// Devuelve `data[pos..pos + len]` solo si cabe entero (sin desbordar la suma).
+fn slice_at<'a>(data: &'a [u8], pos: usize, len: usize, what: &str) -> Result<&'a [u8], String> {
+    pos.checked_add(len)
+        .and_then(|end| data.get(pos..end))
+        .ok_or_else(|| format!("bplist00: {} fuera de rango", what))
 }
 
 fn read_be_uint(bytes: &[u8]) -> u64 {
@@ -138,10 +151,15 @@ fn decode_object(
     ref_size: usize,
     index: usize,
     depth: usize,
+    budget: &mut usize,
 ) -> Result<Plist, String> {
     if depth > 64 {
         return Err("bplist00: profundidad máxima excedida".into());
     }
+    if *budget == 0 {
+        return Err("bplist00: demasiados objetos".into());
+    }
+    *budget -= 1;
     let mut pos = *offsets
         .get(index)
         .ok_or("bplist00: índice de objeto inválido")?;
@@ -205,35 +223,22 @@ fn decode_object(
         // Data
         0x4 => {
             let len = read_length(data, &mut pos, info)?;
-            if pos + len > data.len() {
-                return Err("bplist00: data fuera de rango".into());
-            }
-            Ok(Plist::Data(data[pos..pos + len].to_vec()))
+            Ok(Plist::Data(slice_at(data, pos, len, "data")?.to_vec()))
         }
         // ASCII String
         0x5 => {
             let len = read_length(data, &mut pos, info)?;
-            if pos + len > data.len() {
-                return Err("bplist00: string ASCII fuera de rango".into());
-            }
-            Ok(Plist::String(
-                String::from_utf8_lossy(&data[pos..pos + len]).into_owned(),
-            ))
+            let text = slice_at(data, pos, len, "string ASCII")?;
+            Ok(Plist::String(String::from_utf8_lossy(text).into_owned()))
         }
         // UTF-16BE String
         0x6 => {
             let count = read_length(data, &mut pos, info)?;
             let byte_len = count.checked_mul(2).ok_or("bplist00: overflow UTF-16")?;
-            if pos + byte_len > data.len() {
-                return Err("bplist00: string UTF-16 fuera de rango".into());
-            }
-            let mut u16s = Vec::with_capacity(count);
-            for i in 0..count {
-                u16s.push(u16::from_be_bytes([
-                    data[pos + i * 2],
-                    data[pos + i * 2 + 1],
-                ]));
-            }
+            let u16s: Vec<u16> = slice_at(data, pos, byte_len, "string UTF-16")?
+                .chunks_exact(2)
+                .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                .collect();
             Ok(Plist::String(String::from_utf16_lossy(&u16s)))
         }
         // UID
@@ -247,32 +252,31 @@ fn decode_object(
         // Array
         0xA => {
             let count = read_length(data, &mut pos, info)?;
+            let bytes = count.checked_mul(ref_size).ok_or("bplist00: overflow en array")?;
+            let refs = slice_at(data, pos, bytes, "array")?;
             let mut arr = Vec::with_capacity(count.min(1024));
-            for i in 0..count {
-                let rpos = pos + i * ref_size;
-                if rpos + ref_size > data.len() {
-                    return Err("bplist00: array fuera de rango".into());
-                }
-                let child_idx = read_be_uint(&data[rpos..rpos + ref_size]) as usize;
-                arr.push(decode_object(data, offsets, ref_size, child_idx, depth + 1)?);
+            for r in refs.chunks_exact(ref_size) {
+                let child_idx = read_be_uint(r) as usize;
+                arr.push(decode_object(data, offsets, ref_size, child_idx, depth + 1, budget)?);
             }
             Ok(Plist::Array(arr))
         }
         // Dict
         0xD => {
             let count = read_length(data, &mut pos, info)?;
+            // Primero todas las claves y luego todos los valores
+            let bytes = count
+                .checked_mul(ref_size)
+                .and_then(|b| b.checked_mul(2))
+                .ok_or("bplist00: overflow en dict")?;
+            let refs = slice_at(data, pos, bytes, "dict")?;
+            let (keys, vals) = refs.split_at(bytes / 2);
             let mut map = BTreeMap::new();
-            let vals_base = pos + count * ref_size;
-            for i in 0..count {
-                let kpos = pos + i * ref_size;
-                let vpos = vals_base + i * ref_size;
-                if vpos + ref_size > data.len() {
-                    return Err("bplist00: dict fuera de rango".into());
-                }
-                let k_idx = read_be_uint(&data[kpos..kpos + ref_size]) as usize;
-                let v_idx = read_be_uint(&data[vpos..vpos + ref_size]) as usize;
-                let key_obj = decode_object(data, offsets, ref_size, k_idx, depth + 1)?;
-                let val_obj = decode_object(data, offsets, ref_size, v_idx, depth + 1)?;
+            for (k, v) in keys.chunks_exact(ref_size).zip(vals.chunks_exact(ref_size)) {
+                let k_idx = read_be_uint(k) as usize;
+                let v_idx = read_be_uint(v) as usize;
+                let key_obj = decode_object(data, offsets, ref_size, k_idx, depth + 1, budget)?;
+                let val_obj = decode_object(data, offsets, ref_size, v_idx, depth + 1, budget)?;
                 if let Plist::String(k) = key_obj {
                     map.insert(k, val_obj);
                 }
@@ -489,5 +493,68 @@ mod tests {
         assert!(encoded.starts_with(b"bplist00"));
         let decoded = decode(&encoded).expect("bplist decode failed");
         assert_eq!(info, decoded);
+    }
+
+    fn raw_plist(objects: &[u8], offsets: &[u8]) -> Vec<u8> {
+        let mut out = b"bplist00".to_vec();
+        out.extend_from_slice(objects);
+        let table = out.len() as u64;
+        out.extend_from_slice(offsets);
+        out.extend_from_slice(&[0, 0, 0, 0, 0, 0, 1, 1]);
+        out.extend_from_slice(&(offsets.len() as u64).to_be_bytes());
+        out.extend_from_slice(&0u64.to_be_bytes());
+        out.extend_from_slice(&table.to_be_bytes());
+        out
+    }
+
+    #[test]
+    fn huge_lengths_are_rejected_without_panicking() {
+        // data, string ASCII, UTF-16, array y dict con longitud de 64 bits gigante
+        for marker in [0x4Fu8, 0x5F, 0x6F, 0xAF, 0xDF] {
+            for len in [u64::MAX, u64::MAX / 2, u64::MAX - 17, 1 << 40] {
+                let mut obj = vec![marker, 0x13];
+                obj.extend_from_slice(&len.to_be_bytes());
+                obj.extend_from_slice(&[0; 16]);
+                assert!(decode(&raw_plist(&obj, &[8])).is_err(), "{:02X} {}", marker, len);
+            }
+        }
+        // Tabla de offsets que desborda la suma
+        let mut p = raw_plist(&[0x08], &[8]);
+        let n = p.len();
+        p[n - 8..].copy_from_slice(&u64::MAX.to_be_bytes());
+        assert!(decode(&p).is_err());
+    }
+
+    #[test]
+    fn exponential_references_are_bounded() {
+        // 40 arrays encadenados, cada uno con dos referencias al siguiente (2^40 objetos)
+        let mut objs = Vec::new();
+        let mut offs = Vec::new();
+        for i in 0..40u8 {
+            offs.push(8 + objs.len() as u8);
+            objs.extend_from_slice(&[0xA2, i + 1, i + 1]);
+        }
+        offs.push(8 + objs.len() as u8);
+        objs.push(0x09);
+        assert!(decode(&raw_plist(&objs, &offs)).is_err());
+    }
+
+    #[test]
+    fn corrupted_messages_never_panic() {
+        let base = encode(&Plist::dict(&[
+            ("streams", Plist::Array(vec![Plist::dict(&[("type", Plist::Int(110))])])),
+            ("ekey", Plist::Data(vec![7; 72])),
+            ("name", Plist::String("ñandú".into())),
+        ]));
+        for pos in 0..base.len() {
+            for val in [0x00, 0x13, 0x4F, 0x7F, 0xAF, 0xDF, 0xFF] {
+                let mut m = base.clone();
+                m[pos] = val;
+                let _ = decode(&m);
+            }
+        }
+        for cut in 0..base.len() {
+            let _ = decode(&base[..cut]);
+        }
     }
 }

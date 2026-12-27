@@ -7,17 +7,22 @@
 //! - `GET|POST /api/cmd?<clave>=<valor>` -> Control remoto (volume, mute, pin, ghost, opacity,
 //!   rotate, mirror, sharpen, brightness, contrast, audio_delay, screenshot, fullscreen, close)
 
+//!
+//! Seguridad: solo escucha en `127.0.0.1` y rechaza las peticiones que un navegador hace en nombre
+//! de una página web externa. Sin eso, cualquier sitio abierto en el PC podría ver la pantalla del
+//! iPhone. Los programas (Python, C#, curl...) y las páginas servidas desde `localhost` no cambian.
+
+use crate::net;
 use crate::win32_window::{ApiCommand, SharedUiState};
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::os::windows::io::AsRawSocket;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub fn run_api_server(
     port: u16,
-    service_name: String,
-    local_ip: String,
     ui: Arc<SharedUiState>,
     running: Arc<AtomicBool>,
 ) -> io::Result<()> {
@@ -31,10 +36,10 @@ pub fn run_api_server(
                 let _ = stream.set_nonblocking(false);
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                 let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-                let _ = handle_http(&mut stream, &service_name, &local_ip, &ui);
+                let _ = handle_http(&mut stream, &ui);
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(25));
+                net::wait_one(listener.as_raw_socket(), Duration::from_millis(250))?;
             }
             Err(_) => {
                 std::thread::sleep(Duration::from_millis(100));
@@ -44,25 +49,111 @@ pub fn run_api_server(
     Ok(())
 }
 
-fn handle_http(
-    stream: &mut TcpStream,
-    service_name: &str,
-    local_ip: &str,
-    ui: &Arc<SharedUiState>,
-) -> io::Result<()> {
+/// Lee hasta el final de las cabeceras. Devuelve `None` si no llegan completas a tiempo.
+fn read_head(stream: &mut TcpStream) -> io::Result<Option<String>> {
+    const MAX_HEAD: usize = 32 * 1024;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut head = Vec::new();
     let mut buf = [0u8; 4096];
-    let n = stream.read(&mut buf)?;
-    if n == 0 {
-        return Ok(());
+    loop {
+        if let Some(end) = head.windows(4).position(|w| w == b"\r\n\r\n") {
+            head.truncate(end);
+            return Ok(Some(String::from_utf8_lossy(&head).into_owned()));
+        }
+        if head.len() > MAX_HEAD || Instant::now() >= deadline {
+            return Ok(None);
+        }
+        match stream.read(&mut buf)? {
+            0 => return Ok(None),
+            n => head.extend_from_slice(&buf[..n]),
+        }
     }
-    let req_str = String::from_utf8_lossy(&buf[..n]);
-    let first_line = req_str.lines().next().unwrap_or("");
+}
+
+/// `true` si `authority` (`host[:puerto]`) apunta a este mismo equipo.
+fn is_local_authority(authority: &str) -> bool {
+    let host = match authority.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or(""),
+        None => authority.split(':').next().unwrap_or(""),
+    };
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
+}
+
+/// `true` si la URL u origen (`http://host:puerto/...`) es una página servida desde este equipo.
+fn is_local_page(url: &str) -> bool {
+    url.strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"))
+        .and_then(|rest| rest.split(['/', '?', '#']).next())
+        .is_some_and(is_local_authority)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Access {
+    /// Programa local, o navegador sin página de origen (barra de direcciones).
+    Direct,
+    /// Página web servida desde este equipo: se le permite leer la respuesta (CORS).
+    LocalPage(String),
+    Denied,
+}
+
+/// Decide quién puede usar la API a partir de las cabeceras que el navegador no deja falsificar.
+fn check_access(head: &str) -> Access {
+    let header = |name: &str| {
+        head.split("\r\n")
+            .skip(1)
+            .filter_map(|l| l.split_once(':'))
+            .find(|(k, _)| k.trim().eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.trim())
+    };
+    // Un dominio externo que resuelva a 127.0.0.1 (DNS rebinding) llega con su propio Host
+    if header("host").is_some_and(|h| !is_local_authority(h)) {
+        return Access::Denied;
+    }
+    if let Some(origin) = header("origin") {
+        return if is_local_page(origin) {
+            Access::LocalPage(origin.to_string())
+        } else {
+            Access::Denied
+        };
+    }
+    match header("referer") {
+        Some(page) if is_local_page(page) => Access::Direct,
+        Some(_) => Access::Denied,
+        // Imagen, enlace o iframe de otro sitio que además oculta su dirección
+        None if header("sec-fetch-site").is_some_and(|v| v.eq_ignore_ascii_case("cross-site")) => {
+            Access::Denied
+        }
+        None => Access::Direct,
+    }
+}
+
+fn handle_http(stream: &mut TcpStream, ui: &Arc<SharedUiState>) -> io::Result<()> {
+    let Some(head) = read_head(stream)? else {
+        return Ok(());
+    };
+    let first_line = head.lines().next().unwrap_or("");
     let mut parts = first_line.split_whitespace();
     let method = parts.next().unwrap_or("GET");
     let target = parts.next().unwrap_or("/");
 
+    let allow_origin = match check_access(&head) {
+        Access::Direct => None,
+        Access::LocalPage(origin) => Some(origin),
+        Access::Denied => {
+            return write_http(
+                stream,
+                403,
+                "Forbidden",
+                "application/json; charset=utf-8",
+                None,
+                br#"{"ok":false,"error":"external_origin_not_allowed"}"#,
+            );
+        }
+    };
+    let origin = allow_origin.as_deref();
+
     if method == "OPTIONS" {
-        return write_http(stream, 204, "No Content", "text/plain", &[]);
+        return write_http(stream, 204, "No Content", "text/plain", origin, &[]);
     }
 
     let (path, query) = match target.split_once('?') {
@@ -72,18 +163,19 @@ fn handle_http(
 
     match path {
         "/" | "/api/status" => {
-            let json = build_status_json(service_name, local_ip, ui);
-            write_http(stream, 200, "OK", "application/json; charset=utf-8", json.as_bytes())
+            let json = build_status_json(ui);
+            write_http(stream, 200, "OK", "application/json; charset=utf-8", origin, json.as_bytes())
         }
         "/api/frame.bmp" => {
             if let Some(bmp) = ui.current_frame_bmp() {
-                write_http(stream, 200, "OK", "image/bmp", &bmp)
+                write_http(stream, 200, "OK", "image/bmp", origin, &bmp)
             } else {
                 write_http(
                     stream,
                     503,
                     "Service Unavailable",
                     "application/json; charset=utf-8",
+                    origin,
                     br#"{"ok":false,"error":"no_video_frame"}"#,
                 )
             }
@@ -99,15 +191,16 @@ fn handle_http(
             let json = format!(
                 "{{\"ok\":true,\"applied\":{},\"status\":{}}}",
                 applied,
-                build_status_json(service_name, local_ip, ui)
+                build_status_json(ui)
             );
-            write_http(stream, 200, "OK", "application/json; charset=utf-8", json.as_bytes())
+            write_http(stream, 200, "OK", "application/json; charset=utf-8", origin, json.as_bytes())
         }
         _ => write_http(
             stream,
             404,
             "Not Found",
             "application/json; charset=utf-8",
+            origin,
             br#"{"ok":false,"error":"not_found","endpoints":["/api/status","/api/frame.bmp","/api/cmd"]}"#,
         ),
     }
@@ -222,7 +315,8 @@ fn json_escape(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
-fn build_status_json(service_name: &str, local_ip: &str, ui: &SharedUiState) -> String {
+fn build_status_json(ui: &SharedUiState) -> String {
+    let ip = ui.local_ip().map(|ip| ip.to_string()).unwrap_or_default();
     let snap = ui.snapshot();
     format!(
         "{{\"connected\":{},\"width\":{},\"height\":{},\"fps\":{},\"volume\":{},\"muted\":{},\"always_on_top\":{},\"ghost\":{},\"opacity\":{},\"rotation\":{},\"mirror\":{},\"sharpen\":{},\"brightness\":{},\"contrast\":{},\"audio_delay_ms\":{},\"lang\":\"{}\",\"airplay_name\":\"{}\",\"ip\":\"{}\"}}",
@@ -242,8 +336,8 @@ fn build_status_json(service_name: &str, local_ip: &str, ui: &SharedUiState) -> 
         snap.contrast,
         snap.audio_delay_ms,
         snap.lang_code,
-        json_escape(service_name),
-        json_escape(local_ip),
+        json_escape(&ui.service_name()),
+        ip,
     )
 }
 
@@ -252,24 +346,73 @@ fn write_http(
     code: u16,
     reason: &str,
     content_type: &str,
+    allow_origin: Option<&str>,
     body: &[u8],
 ) -> io::Result<()> {
+    let cors = match allow_origin {
+        Some(o) => format!(
+            "Access-Control-Allow-Origin: {}\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\n",
+            o
+        ),
+        None => String::new(),
+    };
     let head = format!(
         "HTTP/1.1 {} {}\r\n\
          Content-Type: {}\r\n\
          Content-Length: {}\r\n\
-         Access-Control-Allow-Origin: *\r\n\
-         Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
+         {}\
+         Vary: Origin\r\n\
          Cache-Control: no-store\r\n\
          Connection: close\r\n\r\n",
         code,
         reason,
         content_type,
-        body.len()
+        body.len(),
+        cors
     );
     stream.write_all(head.as_bytes())?;
     if !body.is_empty() {
         stream.write_all(body)?;
     }
     stream.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn access(headers: &[&str]) -> Access {
+        check_access(&format!("GET /api/frame.bmp HTTP/1.1\r\n{}", headers.join("\r\n")))
+    }
+
+    #[test]
+    fn programs_and_local_pages_are_allowed() {
+        assert_eq!(access(&["Host: 127.0.0.1:7200", "User-Agent: Python-urllib/3"]), Access::Direct);
+        assert_eq!(access(&[]), Access::Direct); // HTTP/1.0 sin Host
+        assert_eq!(access(&["Host: localhost:7200", "Sec-Fetch-Site: none"]), Access::Direct);
+        assert_eq!(
+            access(&["Host: 127.0.0.1:7200", "Origin: http://localhost:3000", "Sec-Fetch-Site: cross-site"]),
+            Access::LocalPage("http://localhost:3000".into())
+        );
+        assert_eq!(
+            access(&["Host: 127.0.0.1:7200", "Referer: http://localhost:3000/panel", "Sec-Fetch-Site: cross-site"]),
+            Access::Direct
+        );
+    }
+
+    #[test]
+    fn external_websites_are_denied() {
+        for h in [
+            &["Host: 127.0.0.1:7200", "Origin: https://evil.example"][..],
+            &["Host: 127.0.0.1:7200", "origin: null"][..],
+            &["Host: 127.0.0.1:7200", "Origin: http://localhost.evil.example"][..],
+            &["Host: 127.0.0.1:7200", "Origin: http://127.0.0.1.evil.example:80"][..],
+            &["Host: 127.0.0.1:7200", "Referer: https://evil.example/x?http://localhost/"][..],
+            &["Host: 127.0.0.1:7200", "Sec-Fetch-Site: cross-site"][..],
+            &["Host: evil.example:7200"][..],
+            &["HOST: evil.example", "Origin: http://localhost"][..],
+        ] {
+            assert_eq!(access(h), Access::Denied, "{:?}", h);
+        }
+    }
 }

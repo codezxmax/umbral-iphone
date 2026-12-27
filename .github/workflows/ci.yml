@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run unit tests (incluye los decodificadores de Media Foundation)
+        shell: pwsh
+        run: |
+          # Los tests de códecs se omiten cuando existe la variable CI; aquí sí interesa correrlos
+          Remove-Item Env:CI -ErrorAction SilentlyContinue
+          cargo test
+
+      - name: Build release executable
+        run: cargo build --release
+
+      - name: Smoke test (arranca, atiende y cierra)
+        shell: pwsh
+        run: |
+          $app = Start-Process target\release\umbral-iphone.exe -ArgumentList '--name', 'CI' -PassThru
+          $status = $null
+          foreach ($i in 1..40) {
+            try { $status = Invoke-RestMethod http://127.0.0.1:7200/api/status -TimeoutSec 2; break } catch { Start-Sleep -Milliseconds 250 }
+          }
+          if (!$status) { throw 'La API no respondió' }
+          $status | ConvertTo-Json
+
+          # Una página web externa no debe poder usar la API
+          $r = Invoke-WebRequest http://127.0.0.1:7200/api/frame.bmp -Headers @{ Origin = 'https://example.com' } -SkipHttpErrorCheck
+          if ($r.StatusCode -ne 403) { throw "Origen externo: se esperaba 403 y fue $($r.StatusCode)" }
+
+          # El servidor AirPlay contesta GET /info
+          $tcp = [Net.Sockets.TcpClient]::new('127.0.0.1', 7000)
+          $io = $tcp.GetStream(); $io.ReadTimeout = 5000
+          $req = [Text.Encoding]::ASCII.GetBytes("GET /info RTSP/1.0`r`nCSeq: 1`r`n`r`n")
+          $io.Write($req, 0, $req.Length)
+          $buf = [byte[]]::new(4096); $n = $io.Read($buf, 0, $buf.Length); $tcp.Close()
+          $first = [Text.Encoding]::ASCII.GetString($buf, 0, [Math]::Min($n, 15))
+          if ($first -ne 'RTSP/1.0 200 OK') { throw "Respuesta AirPlay inesperada: $first" }
+
+          Invoke-RestMethod 'http://127.0.0.1:7200/api/cmd?close=1' | Out-Null
+          if (!$app.WaitForExit(10000)) { $app.Kill(); throw 'La app no cerró en 10 s' }

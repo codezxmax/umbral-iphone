@@ -216,7 +216,12 @@ impl Drop for DllFairPlayProvider {
 }
 
 /// Busca y carga `fairplay.dll` automáticamente (por CLI, junto al `.exe` o en el directorio actual).
-pub fn load_default_provider(explicit_path: Option<&str>) -> (Box<dyn FairPlayProvider>, Option<PathBuf>) {
+///
+/// Sin DLL utilizable devuelve el proveedor de respaldo y, si había una pero no cargó, el motivo.
+pub fn load_default_provider(
+    explicit_path: Option<&str>,
+) -> (Box<dyn FairPlayProvider>, Result<PathBuf, Option<String>>) {
+    let mut failure = None;
     let mut candidates = Vec::new();
     if let Some(p) = explicit_path {
         candidates.push(PathBuf::from(p));
@@ -239,14 +244,15 @@ pub fn load_default_provider(explicit_path: Option<&str>) -> (Box<dyn FairPlayPr
             match DllFairPlayProvider::load(&path) {
                 Ok(prov) => {
                     let loaded = prov.loaded_path().to_path_buf();
-                    return (Box::new(prov), Some(loaded));
+                    return (Box::new(prov), Ok(loaded));
                 }
                 Err(e) => {
                     eprintln!("[FairPlay] Error cargando {}: {}", path.display(), e);
+                    failure.get_or_insert(e);
                 }
             }
         }
     }
 
-    (Box::new(UnconfiguredFairPlay), None)
+    (Box::new(UnconfiguredFairPlay), Err(failure))
 }

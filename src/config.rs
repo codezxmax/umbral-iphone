@@ -1,5 +1,6 @@
 //! Persistencia ligera de preferencias en `umbral.ini` (junto al ejecutable), sin crates externos.
 
+use crate::crypto::{random_bytes_32, to_hex};
 use crate::i18n::Lang;
 use std::fs;
 use std::path::PathBuf;
@@ -21,6 +22,9 @@ pub struct AppConfig {
     pub rotation: u8,    // 0=0°, 1=90°, 2=180°, 3=270°
     pub mirror_h: bool,
     pub lang: Lang,
+    /// Escala (DPI) de la pantalla con la que se guardaron las medidas de la ventana.
+    /// `None` = archivo de una versión anterior, que medía en píxeles virtuales de 96 DPI.
+    pub dpi: Option<u32>,
 }
 
 impl Default for AppConfig {
@@ -41,6 +45,7 @@ impl Default for AppConfig {
             rotation: 0,
             mirror_h: false,
             lang: Lang::detect_system(),
+            dpi: Some(96),
         }
     }
 }
@@ -72,13 +77,52 @@ pub fn config_path() -> PathBuf {
     PathBuf::from("umbral.ini")
 }
 
+/// Semilla Ed25519 propia de esta instalación, creada la primera vez con el azar de Windows.
+///
+/// Se guarda en `%APPDATA%` (no junto al .exe) para que copiar la carpeta portable a otro equipo
+/// no duplique la identidad AirPlay.
+pub fn load_or_create_identity() -> [u8; 32] {
+    let path = match appdata_dir() {
+        Some(dir) => {
+            let _ = fs::create_dir_all(&dir);
+            dir.join("identity.key")
+        }
+        None => config_path().with_file_name("identity.key"),
+    };
+    if let Some(seed) = fs::read_to_string(&path).ok().and_then(|t| parse_hex_32(t.trim())) {
+        return seed;
+    }
+    let seed = random_bytes_32();
+    if let Err(e) = fs::write(&path, to_hex(&seed)) {
+        eprintln!("[Config] No se pudo guardar {}: {}", path.display(), e);
+    }
+    seed
+}
+
+fn parse_hex_32(text: &str) -> Option<[u8; 32]> {
+    if text.len() != 64 || !text.is_ascii() {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&text[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
 impl AppConfig {
     pub fn load() -> Self {
-        let mut cfg = Self::default();
-        let path = config_path();
-        let Ok(text) = fs::read_to_string(path) else {
-            return cfg;
-        };
+        match fs::read_to_string(config_path()) {
+            Ok(text) => Self::parse(&text),
+            Err(_) => Self::default(),
+        }
+    }
+
+    fn parse(text: &str) -> Self {
+        let mut cfg = Self { dpi: None, ..Self::default() };
+        // Windows aparca las ventanas minimizadas en -32000: versiones anteriores guardaban esa
+        // posición (y su tamaño de 160 px) y la app reabría fuera de la pantalla.
+        let mut was_minimized = false;
 
         for line in text.lines() {
             let trimmed = line.trim();
@@ -91,22 +135,24 @@ impl AppConfig {
                 match key {
                     "x" => {
                         if let Ok(n) = val.parse::<i32>() {
-                            cfg.x = n.clamp(-2000, 8000);
+                            was_minimized |= n <= -30000;
+                            cfg.x = n.clamp(-16000, 16000);
                         }
                     }
                     "y" => {
                         if let Ok(n) = val.parse::<i32>() {
-                            cfg.y = n.clamp(-1000, 4000);
+                            was_minimized |= n <= -30000;
+                            cfg.y = n.clamp(-16000, 16000);
                         }
                     }
                     "width" => {
                         if let Ok(n) = val.parse::<i32>() {
-                            cfg.width = n.clamp(140, 3840);
+                            cfg.width = n.clamp(140, 7680);
                         }
                     }
                     "height" => {
                         if let Ok(n) = val.parse::<i32>() {
-                            cfg.height = n.clamp(240, 2160);
+                            cfg.height = n.clamp(240, 7680);
                         }
                     }
                     "audio_delay_ms" => {
@@ -156,9 +202,16 @@ impl AppConfig {
                             cfg.lang = l;
                         }
                     }
+                    "dpi" => {
+                        cfg.dpi = val.parse::<u32>().ok().filter(|d| (48..=960).contains(d));
+                    }
                     _ => {}
                 }
             }
+        }
+        if was_minimized {
+            let d = Self::default();
+            (cfg.x, cfg.y, cfg.width, cfg.height, cfg.dpi) = (d.x, d.y, d.width, d.height, d.dpi);
         }
         cfg
     }
@@ -180,7 +233,8 @@ impl AppConfig {
              contrast={}\n\
              rotation={}\n\
              mirror_h={}\n\
-             lang={}\n",
+             lang={}\n\
+             dpi={}\n",
             self.x,
             self.y,
             self.width,
@@ -196,7 +250,38 @@ impl AppConfig {
             self.rotation,
             self.mirror_h,
             self.lang.code(),
+            self.dpi.unwrap_or(96),
         );
         let _ = fs::write(config_path(), content);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn position_saved_while_minimized_is_repaired() {
+        let c = AppConfig::parse("x=-32000\ny=-32000\nwidth=160\nheight=240\nvolume_pct=35\n");
+        let d = AppConfig::default();
+        assert_eq!((c.x, c.y, c.width, c.height), (d.x, d.y, d.width, d.height));
+        assert_eq!(c.volume_pct, 35, "el resto de preferencias se conserva");
+    }
+
+    #[test]
+    fn previous_version_files_are_recognized() {
+        let c = AppConfig::parse("x=300\ny=80\nwidth=400\nheight=866\nrotation=1\n");
+        assert_eq!((c.x, c.y, c.width, c.height, c.rotation), (300, 80, 400, 866, 1));
+        assert_eq!(c.dpi, None);
+        assert_eq!(AppConfig::parse("dpi=144\n").dpi, Some(144));
+        assert_eq!(AppConfig::parse("dpi=7\n").dpi, None);
+    }
+
+    #[test]
+    fn identity_hex_roundtrip() {
+        let seed = random_bytes_32();
+        assert_eq!(parse_hex_32(&to_hex(&seed)), Some(seed));
+        assert_eq!(parse_hex_32("zz"), None);
+        assert_eq!(parse_hex_32(&"ñ".repeat(32)), None);
     }
 }

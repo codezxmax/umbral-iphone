@@ -377,6 +377,8 @@ pub struct H264Decoder {
     pixel_format: PixelFormat,
     com_inited: bool,
     mf_started: bool,
+    /// Memoria de cuadros ya mostrados, lista para reutilizar (cada cuadro ocupa ~8 MB).
+    spare: Vec<Vec<u8>>,
 }
 
 // COM se inicializa en modo COINIT_MULTITHREADED (MTA), por lo que el MFT puede usarse bajo Mutex entre hilos.
@@ -457,6 +459,7 @@ impl H264Decoder {
                 pixel_format: PixelFormat::Nv12,
                 com_inited,
                 mf_started: true,
+                spare: Vec::new(),
             };
 
             dec.configure_output_type()?;
@@ -552,11 +555,22 @@ impl H264Decoder {
         }
     }
 
+    /// Devuelve la memoria de un cuadro que ya no se usa.
+    pub fn recycle(&mut self, buf: Vec<u8>) {
+        if self.spare.len() < 2 {
+            self.spare.push(buf);
+        }
+    }
+
     /// Alimenta un paquete H.264 Annex-B y devuelve los frames BGRA decodificados.
+    ///
+    /// Todo paquete se decodifica (los siguientes dependen de él), pero si `is_stale` indica que ya
+    /// hay uno más nuevo esperando, se omite la conversión a BGRA para recuperar el atraso.
     pub fn decode(
         &mut self,
         annex_b: &[u8],
         timestamp_ms: u32,
+        is_stale: &dyn Fn() -> bool,
     ) -> Result<Vec<DecodedFrame>, String> {
         if annex_b.is_empty() {
             return Ok(Vec::new());
@@ -569,7 +583,10 @@ impl H264Decoder {
             let mut hr = mft_process_input(self.mft, 0, sample, 0);
 
             if hr == MF_E_NOTACCEPTING {
-                self.drain_output(&mut frames)?;
+                if let Err(e) = self.drain_output(&mut frames, is_stale) {
+                    com_release(sample);
+                    return Err(e);
+                }
                 hr = mft_process_input(self.mft, 0, sample, 0);
             }
             com_release(sample);
@@ -578,13 +595,17 @@ impl H264Decoder {
                 return Err(format!("ProcessInput falló: 0x{:08X}", hr as u32));
             }
 
-            self.drain_output(&mut frames)?;
+            self.drain_output(&mut frames, is_stale)?;
         }
 
         Ok(frames)
     }
 
-    unsafe fn drain_output(&mut self, frames: &mut Vec<DecodedFrame>) -> Result<(), String> {
+    unsafe fn drain_output(
+        &mut self,
+        frames: &mut Vec<DecodedFrame>,
+        is_stale: &dyn Fn() -> bool,
+    ) -> Result<(), String> {
         for _ in 0..8 {
             let mut stream_info = MftOutputStreamInfo {
                 dw_flags: 0,
@@ -646,8 +667,10 @@ impl H264Decoder {
             }
 
             if !out_data.p_sample.is_null() {
-                if let Some(frame) = self.extract_bgra_frame(out_data.p_sample) {
-                    frames.push(frame);
+                if !is_stale() {
+                    if let Some(frame) = self.extract_bgra_frame(out_data.p_sample) {
+                        frames.push(frame);
+                    }
                 }
                 com_release(out_data.p_sample);
             }
@@ -656,7 +679,7 @@ impl H264Decoder {
         Ok(())
     }
 
-    unsafe fn extract_bgra_frame(&self, sample: *mut c_void) -> Option<DecodedFrame> {
+    unsafe fn extract_bgra_frame(&mut self, sample: *mut c_void) -> Option<DecodedFrame> {
         if self.display_width == 0 || self.display_height == 0 || self.coded_height == 0 {
             return None;
         }
@@ -681,7 +704,11 @@ impl H264Decoder {
         let coded_h = self.coded_height as usize;
 
         let bgra = match self.pixel_format {
-            PixelFormat::Nv12 => nv12_to_bgra(slice, w, h, stride, coded_h),
+            PixelFormat::Nv12 => {
+                let mut out = self.spare.pop().unwrap_or_default();
+                out.resize(w * h * 4, 0);
+                nv12_to_bgra(slice, w, h, stride, coded_h, &mut out).then_some(out)
+            }
             PixelFormat::Iyuv => iyuv_to_bgra(slice, w, h, stride, coded_h),
         };
 
@@ -782,68 +809,107 @@ fn clamp_u8(v: i32) -> u8 {
     }
 }
 
-/// Conversión rápida en enteros de NV12 (BT.709 / video HD) a BGRA32 (2 píxeles por iteración).
+/// Conversión en enteros de NV12 (BT.709 / video HD) a BGRA32. `out` debe medir `width * height * 4`.
+/// Devuelve `false` si `src` no contiene el cuadro completo.
 fn nv12_to_bgra(
     src: &[u8],
     width: usize,
     height: usize,
     stride: usize,
     coded_height: usize,
-) -> Option<Vec<u8>> {
+    out: &mut [u8],
+) -> bool {
     let uv_offset = stride * coded_height;
-    let needed = uv_offset + stride * ((height + 1) / 2);
-    if src.len() < needed {
-        return None;
+    let needed = uv_offset + stride * height.div_ceil(2);
+    if src.len() < needed || out.len() != width * height * 4 || width == 0 {
+        return false;
     }
 
-    let mut out = vec![0u8; width * height * 4];
-    let pairs = width / 2;
-
-    for y in 0..height {
+    for (y, dst_row) in out.chunks_exact_mut(width * 4).enumerate() {
         let y_row = &src[y * stride..y * stride + width];
         let uv_row_start = uv_offset + (y >> 1) * stride;
         let uv_row = &src[uv_row_start..uv_row_start + stride];
-        let dst_row = &mut out[y * width * 4..(y + 1) * width * 4];
+        #[cfg(target_arch = "x86_64")]
+        let done = nv12_row_sse2(y_row, uv_row, dst_row);
+        #[cfg(not(target_arch = "x86_64"))]
+        let done = 0;
+        nv12_row_scalar(y_row, uv_row, dst_row, done);
+    }
+    true
+}
 
-        for p in 0..pairs {
-            let x = p * 2;
-            let u = uv_row[x] as i32 - 128;
-            let v = uv_row[x + 1] as i32 - 128;
+/// Versión de referencia, píxel a píxel, desde la columna `from` (siempre par).
+fn nv12_row_scalar(y_row: &[u8], uv_row: &[u8], dst_row: &mut [u8], from: usize) {
+    for x in from..y_row.len() {
+        let uv_idx = (x & !1).min(uv_row.len().saturating_sub(2));
+        let u = uv_row[uv_idx] as i32 - 128;
+        let v = uv_row[uv_idx + 1] as i32 - 128;
+        let c = (y_row[x] as i32 - 16).max(0) * 298;
+        let o = x * 4;
+        dst_row[o] = clamp_u8((c + 541 * u + 128) >> 8);
+        dst_row[o + 1] = clamp_u8((c - 55 * u - 136 * v + 128) >> 8);
+        dst_row[o + 2] = clamp_u8((c + 459 * v + 128) >> 8);
+        dst_row[o + 3] = 255;
+    }
+}
 
-            let r_off = 459 * v + 128;
-            let g_off = -55 * u - 136 * v + 128;
-            let b_off = 541 * u + 128;
+/// Mismo cálculo, 8 píxeles por vuelta, con SSE2 (presente en todo Windows x64).
+/// Devuelve cuántas columnas convirtió. El resultado es idéntico bit a bit a `nv12_row_scalar`.
+#[cfg(target_arch = "x86_64")]
+fn nv12_row_sse2(y_row: &[u8], uv_row: &[u8], dst_row: &mut [u8]) -> usize {
+    use std::arch::x86_64::*;
+    let blocks = (y_row.len() / 8).min(uv_row.len() / 8).min(dst_row.len() / 32);
+    // SAFETY: SSE2 es parte de x86_64, y `blocks` garantiza 8 bytes de Y, 8 de UV y 32 de destino
+    // por vuelta. Todas las cargas y escrituras son sin alineación.
+    unsafe {
+        let zero = _mm_setzero_si128();
+        let k16 = _mm_set1_epi16(16);
+        let k128 = _mm_set1_epi16(128);
+        let round = _mm_set1_epi32(128);
+        let alpha = _mm_set1_epi16(255);
+        // Coeficientes por pares (Y, croma) para _mm_madd_epi16: a*ca + b*cb en 32 bits exactos
+        let k_yu_b = _mm_set1_epi32((541 << 16) | 298);
+        let k_yv_r = _mm_set1_epi32((459 << 16) | 298);
+        let k_yu_g = _mm_set1_epi32(((-55i32) << 16) | 298);
+        let k_v_g = _mm_set1_epi32((-136i32) & 0xFFFF);
 
-            let c0 = (y_row[x] as i32 - 16).max(0) * 298;
-            let o0 = x * 4;
-            dst_row[o0] = clamp_u8((c0 + b_off) >> 8);
-            dst_row[o0 + 1] = clamp_u8((c0 + g_off) >> 8);
-            dst_row[o0 + 2] = clamp_u8((c0 + r_off) >> 8);
-            dst_row[o0 + 3] = 255;
+        for b in 0..blocks {
+            let y8 = _mm_loadl_epi64(y_row.as_ptr().add(b * 8) as *const __m128i);
+            let uv8 = _mm_loadl_epi64(uv_row.as_ptr().add(b * 8) as *const __m128i);
+            // max(Y - 16, 0): la resta saturada sin signo ya hace el recorte
+            let y = _mm_subs_epu16(_mm_unpacklo_epi8(y8, zero), k16);
+            let uv = _mm_sub_epi16(_mm_unpacklo_epi8(uv8, zero), k128);
+            // u0 u0 u1 u1 u2 u2 u3 u3 / v0 v0 v1 v1 ...
+            let u = _mm_shufflehi_epi16(_mm_shufflelo_epi16(uv, 0b10_10_00_00), 0b10_10_00_00);
+            let v = _mm_shufflehi_epi16(_mm_shufflelo_epi16(uv, 0b11_11_01_01), 0b11_11_01_01);
 
-            let c1 = (y_row[x + 1] as i32 - 16).max(0) * 298;
-            let o1 = o0 + 4;
-            dst_row[o1] = clamp_u8((c1 + b_off) >> 8);
-            dst_row[o1 + 1] = clamp_u8((c1 + g_off) >> 8);
-            dst_row[o1 + 2] = clamp_u8((c1 + r_off) >> 8);
-            dst_row[o1 + 3] = 255;
-        }
+            let scale = |a: __m128i| _mm_srai_epi32(_mm_add_epi32(a, round), 8);
+            let (yu_lo, yu_hi) = (_mm_unpacklo_epi16(y, u), _mm_unpackhi_epi16(y, u));
+            let (yv_lo, yv_hi) = (_mm_unpacklo_epi16(y, v), _mm_unpackhi_epi16(y, v));
+            let (v_lo, v_hi) = (_mm_unpacklo_epi16(v, zero), _mm_unpackhi_epi16(v, zero));
 
-        if width & 1 == 1 {
-            let x = width - 1;
-            let uv_idx = (x & !1).min(stride.saturating_sub(2));
-            let u = uv_row[uv_idx] as i32 - 128;
-            let v = uv_row[uv_idx + 1] as i32 - 128;
-            let c = (y_row[x] as i32 - 16).max(0) * 298;
-            let o = x * 4;
-            dst_row[o] = clamp_u8((c + 541 * u + 128) >> 8);
-            dst_row[o + 1] = clamp_u8((c - 55 * u - 136 * v + 128) >> 8);
-            dst_row[o + 2] = clamp_u8((c + 459 * v + 128) >> 8);
-            dst_row[o + 3] = 255;
+            let blue = _mm_packs_epi32(
+                scale(_mm_madd_epi16(yu_lo, k_yu_b)),
+                scale(_mm_madd_epi16(yu_hi, k_yu_b)),
+            );
+            let red = _mm_packs_epi32(
+                scale(_mm_madd_epi16(yv_lo, k_yv_r)),
+                scale(_mm_madd_epi16(yv_hi, k_yv_r)),
+            );
+            let green = _mm_packs_epi32(
+                scale(_mm_add_epi32(_mm_madd_epi16(yu_lo, k_yu_g), _mm_madd_epi16(v_lo, k_v_g))),
+                scale(_mm_add_epi32(_mm_madd_epi16(yu_hi, k_yu_g), _mm_madd_epi16(v_hi, k_v_g))),
+            );
+
+            // Recorte a 0..255 y entrelazado B G R A
+            let bg = _mm_unpacklo_epi8(_mm_packus_epi16(blue, zero), _mm_packus_epi16(green, zero));
+            let ra = _mm_unpacklo_epi8(_mm_packus_epi16(red, zero), _mm_packus_epi16(alpha, zero));
+            let dst = dst_row.as_mut_ptr().add(b * 32) as *mut __m128i;
+            _mm_storeu_si128(dst, _mm_unpacklo_epi16(bg, ra));
+            _mm_storeu_si128(dst.add(1), _mm_unpackhi_epi16(bg, ra));
         }
     }
-
-    Some(out)
+    blocks * 8
 }
 
 /// Conversión de respaldo IYUV (YUV420 planar) a BGRA32.
@@ -903,5 +969,42 @@ mod tests {
         }
         let mut decoder = H264Decoder::new().expect("H264Decoder::new debe inicializarse en Windows");
         decoder.flush();
+    }
+
+    #[test]
+    fn fast_nv12_conversion_matches_reference_exactly() {
+        // Todas las combinaciones de Y con una rejilla fina de U/V, incluidos los extremos
+        let width = 256usize;
+        let y_row: Vec<u8> = (0..=255).collect();
+        for u in (0..=255u16).step_by(5) {
+            for v in (0..=255u16).step_by(5) {
+                let uv_row: Vec<u8> = (0..width / 2).flat_map(|_| [u as u8, v as u8]).collect();
+                let (mut fast, mut slow) = (vec![0u8; width * 4], vec![0u8; width * 4]);
+                assert!(nv12_to_bgra(&[&y_row[..], &uv_row[..]].concat(), width, 1, width, 1, &mut fast));
+                nv12_row_scalar(&y_row, &uv_row, &mut slow, 0);
+                assert_eq!(fast, slow, "u={} v={}", u, v);
+            }
+        }
+    }
+
+    #[test]
+    fn nv12_handles_odd_sizes_and_padding() {
+        let mut seed = 12345u32;
+        let mut rnd = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 24) as u8
+        };
+        for (w, h, stride, coded_h) in [(1, 1, 16, 16), (7, 5, 16, 16), (33, 9, 48, 16), (998, 6, 1008, 8)] {
+            let src: Vec<u8> = (0..stride * coded_h * 3 / 2).map(|_| rnd()).collect();
+            let mut out = vec![0u8; w * h * 4];
+            assert!(nv12_to_bgra(&src, w, h, stride, coded_h, &mut out));
+            for y in 0..h {
+                let mut row = vec![0u8; w * 4];
+                let uv = stride * coded_h + (y / 2) * stride;
+                nv12_row_scalar(&src[y * stride..][..w], &src[uv..][..stride], &mut row, 0);
+                assert_eq!(&out[y * w * 4..][..w * 4], &row[..], "{}x{} fila {}", w, h, y);
+            }
+            assert!(!nv12_to_bgra(&src[..stride], w, h, stride, coded_h, &mut out));
+        }
     }
 }

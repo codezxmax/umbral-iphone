@@ -105,6 +105,11 @@ impl Lang {
 
 pub struct Strings {
     pub waiting_status: &'static str,
+    pub no_fairplay: &'static str,
+    pub no_ffmpeg: &'static str,
+    pub toast_no_ffmpeg: &'static str,
+    pub toast_no_audio: &'static str,
+    pub no_network: &'static str,
     pub guide_body: &'static str,
     pub menu_pin: &'static str,
     pub menu_ghost: &'static str,
@@ -168,6 +173,11 @@ pub fn tr(lang: Lang) -> &'static Strings {
 
 static ES: Strings = Strings {
     waiting_status: "AirPlay listo — esperando iPhone...",
+    no_fairplay: "Falta fairplay.dll: el iPhone no podrá conectar. Cópiala junto al .exe y reinicia.",
+    no_ffmpeg: "AirPlay listo, pero sin audio: falta ffmpeg.",
+    toast_no_ffmpeg: "Sin audio: falta ffmpeg",
+    toast_no_audio: "Sin audio",
+    no_network: "sin red",
     guide_body: "1. Conecta tu iPhone al mismo Wi-Fi.\n\
                  2. Centro de Control → Duplicar pantalla.\n\
                  3. Selecciona \"Umbral iPhone\".\n\n\
@@ -223,6 +233,11 @@ static ES: Strings = Strings {
 
 static EN: Strings = Strings {
     waiting_status: "AirPlay ready — waiting for iPhone...",
+    no_fairplay: "fairplay.dll is missing: the iPhone can't connect. Copy it next to the .exe and restart.",
+    no_ffmpeg: "AirPlay ready, but no audio: ffmpeg is missing.",
+    toast_no_ffmpeg: "No audio: ffmpeg is missing",
+    toast_no_audio: "No audio",
+    no_network: "no network",
     guide_body: "1. Connect your iPhone to the same Wi-Fi.\n\
                  2. Open Control Center → Screen Mirroring.\n\
                  3. Select \"Umbral iPhone\".\n\n\
@@ -278,6 +293,11 @@ static EN: Strings = Strings {
 
 static PT: Strings = Strings {
     waiting_status: "AirPlay pronto — aguardando iPhone...",
+    no_fairplay: "Falta fairplay.dll: o iPhone não conseguirá conectar. Copie-a para junto do .exe e reinicie.",
+    no_ffmpeg: "AirPlay pronto, mas sem áudio: falta o ffmpeg.",
+    toast_no_ffmpeg: "Sem áudio: falta o ffmpeg",
+    toast_no_audio: "Sem áudio",
+    no_network: "sem rede",
     guide_body: "1. Conecte seu iPhone ao mesmo Wi-Fi.\n\
                  2. Central de Controle → Espelhar Tela.\n\
                  3. Selecione \"Umbral iPhone\".\n\n\
@@ -333,6 +353,11 @@ static PT: Strings = Strings {
 
 static FR: Strings = Strings {
     waiting_status: "AirPlay prêt — en attente d'un iPhone...",
+    no_fairplay: "fairplay.dll manquante : l'iPhone ne pourra pas se connecter. Copiez-la près du .exe et relancez.",
+    no_ffmpeg: "AirPlay prêt, mais sans son : ffmpeg manquant.",
+    toast_no_ffmpeg: "Pas de son : ffmpeg manquant",
+    toast_no_audio: "Pas de son",
+    no_network: "hors réseau",
     guide_body: "1. Connectez votre iPhone au même Wi-Fi.\n\
                  2. Centre de contrôle → Recopie de l'écran.\n\
                  3. Sélectionnez \"Umbral iPhone\".\n\n\
@@ -388,6 +413,11 @@ static FR: Strings = Strings {
 
 static DE: Strings = Strings {
     waiting_status: "AirPlay bereit — warte auf iPhone...",
+    no_fairplay: "fairplay.dll fehlt: Das iPhone kann sich nicht verbinden. Neben die .exe kopieren und neu starten.",
+    no_ffmpeg: "AirPlay bereit, aber ohne Ton: ffmpeg fehlt.",
+    toast_no_ffmpeg: "Kein Ton: ffmpeg fehlt",
+    toast_no_audio: "Kein Ton",
+    no_network: "kein Netzwerk",
     guide_body: "1. Verbinde dein iPhone mit demselben WLAN.\n\
                  2. Kontrollzentrum → Bildschirmsynchronisierung.\n\
                  3. Wähle \"Umbral iPhone\".\n\n\
@@ -443,6 +473,11 @@ static DE: Strings = Strings {
 
 static IT: Strings = Strings {
     waiting_status: "AirPlay pronto — in attesa di iPhone...",
+    no_fairplay: "Manca fairplay.dll: l'iPhone non potrà connettersi. Copiala accanto al .exe e riavvia.",
+    no_ffmpeg: "AirPlay pronto, ma senza audio: manca ffmpeg.",
+    toast_no_ffmpeg: "Senza audio: manca ffmpeg",
+    toast_no_audio: "Senza audio",
+    no_network: "nessuna rete",
     guide_body: "1. Collega l'iPhone allo stesso Wi-Fi.\n\
                  2. Centro di Controllo → Duplica schermo.\n\
                  3. Seleziona \"Umbral iPhone\".\n\n\
@@ -498,6 +533,11 @@ static IT: Strings = Strings {
 
 static JA: Strings = Strings {
     waiting_status: "AirPlay 待機中 — iPhone を接続してください...",
+    no_fairplay: "fairplay.dll がないため iPhone は接続できません。.exe と同じ場所に置いて再起動してください。",
+    no_ffmpeg: "AirPlay 準備完了（音声なし: ffmpeg が必要）",
+    toast_no_ffmpeg: "音声なし: ffmpeg が必要",
+    toast_no_audio: "音声なし",
+    no_network: "ネットワークなし",
     guide_body: "1. iPhone を同じ Wi-Fi に接続します。\n\
                  2. コントロールセンター → 画面ミラーリング。\n\
                  3. \"Umbral iPhone\" を選択します。\n\n\
@@ -553,6 +593,11 @@ static JA: Strings = Strings {
 
 static ZH: Strings = Strings {
     waiting_status: "AirPlay 就绪 — 等待 iPhone 连接...",
+    no_fairplay: "缺少 fairplay.dll，iPhone 无法连接。请将其放在 .exe 旁边并重新启动。",
+    no_ffmpeg: "AirPlay 已就绪，但没有声音：缺少 ffmpeg。",
+    toast_no_ffmpeg: "没有声音：缺少 ffmpeg",
+    toast_no_audio: "没有声音",
+    no_network: "无网络",
     guide_body: "1. 将 iPhone 连接到同一 Wi-Fi。\n\
                  2. 打开控制中心 → 屏幕镜像。\n\
                  3. 选择 \"Umbral iPhone\"。\n\n\

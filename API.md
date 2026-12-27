@@ -30,6 +30,11 @@ Cualquier programa en **Python, JavaScript/Node.js, C#, Go, Java, C++, PowerShel
 - `fullscreen=toggle` — Pantalla completa
 - `close=1` — Cierra Umbral iPhone
 
+### Quién puede usar la API
+- **Programas de este PC** (Python, C#, Go, curl, PowerShell...): sin restricciones.
+- **Páginas web servidas desde este PC** (`http://localhost:...` o `http://127.0.0.1:...`): permitidas, con CORS.
+- **Cualquier otra página web**: rechazada con `403`. Sin esta regla, un sitio cualquiera abierto en el navegador podría ver la pantalla del iPhone. Un `.html` abierto con doble clic (`file://`) también cuenta como externo: sírvelo con, por ejemplo, `python -m http.server`.
+
 ---
 
 ## Ejemplos rápidos
@@ -49,7 +54,7 @@ urllib.request.urlopen("http://127.0.0.1:7200/api/cmd?pin=true&sharpen=true&volu
 urllib.request.urlretrieve("http://127.0.0.1:7200/api/frame.bmp", "iphone.bmp")
 ```
 
-### JavaScript / Node.js / Navegador
+### JavaScript / Node.js / Navegador (página servida desde `localhost`)
 ```js
 const status = await fetch("http://127.0.0.1:7200/api/status").then(r => r.json());
 console.log(status);

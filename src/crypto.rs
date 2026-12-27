@@ -839,24 +839,25 @@ pub fn ed25519_verify(public: &[u8; 32], message: &[u8], sig: &[u8; 64]) -> bool
     r_calc == r_bytes
 }
 
-/// Genera 32 bytes pseudo-aleatorios usando entropía del tiempo y direcciones de memoria (sin crates).
-pub fn random_bytes_32() -> [u8; 32] {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let pid = std::process::id();
-    let stack_var = 0u8;
-    let addr = (&stack_var as *const u8) as usize;
+#[link(name = "bcrypt")]
+extern "system" {
+    fn BCryptGenRandom(h_algorithm: *mut std::ffi::c_void, buf: *mut u8, len: u32, flags: u32) -> i32;
+}
 
-    let mut seed_input = Vec::with_capacity(32);
-    seed_input.extend_from_slice(&now.to_le_bytes());
-    seed_input.extend_from_slice(&pid.to_le_bytes());
-    seed_input.extend_from_slice(&addr.to_le_bytes());
-    let h = sha512(&[&seed_input]);
+/// Genera 32 bytes con el generador criptográfico de Windows (`BCryptGenRandom`).
+pub fn random_bytes_32() -> [u8; 32] {
+    const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
     let mut out = [0u8; 32];
-    out.copy_from_slice(&h[..32]);
+    let status = unsafe {
+        BCryptGenRandom(
+            std::ptr::null_mut(),
+            out.as_mut_ptr(),
+            out.len() as u32,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    };
+    // Sin azar del sistema no hay claves seguras: mejor detenerse que inventar una predecible.
+    assert!(status >= 0, "BCryptGenRandom falló: 0x{:08X}", status as u32);
     out
 }
 
@@ -873,6 +874,13 @@ pub fn to_hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn system_random_is_not_constant() {
+        let (a, b) = (random_bytes_32(), random_bytes_32());
+        assert_ne!(a, b);
+        assert_ne!(a, [0u8; 32]);
+    }
 
     #[test]
     fn sha512_nist_abc() {
