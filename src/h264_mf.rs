@@ -1001,11 +1001,13 @@ mod tests {
         [GREEN, BLUE, WHITE, BLACK],
     ];
 
-    fn assert_quadrants(frame: &DecodedFrame, want: &[[u8; 3]; 4]) {
-        assert_eq!((frame.width, frame.height), (130, 98));
-        assert_eq!(frame.bgra.len(), 130 * 98 * 4);
-        for ((x, y), color) in [(30, 20), (100, 20), (30, 75), (100, 75)].into_iter().zip(want) {
-            let px = &frame.bgra[(y * 130 + x) * 4..][..3];
+    /// Comprueba el color en el centro de cada cuarto del cuadro.
+    fn assert_quadrants(frame: &DecodedFrame, (w, h): (usize, usize), want: &[[u8; 3]; 4]) {
+        assert_eq!((frame.width as usize, frame.height as usize), (w, h));
+        assert_eq!(frame.bgra.len(), w * h * 4);
+        let (x1, x2, y1, y2) = (w / 4, w * 3 / 4, h / 4, h * 3 / 4);
+        for ((x, y), color) in [(x1, y1), (x2, y1), (x1, y2), (x2, y2)].into_iter().zip(want) {
+            let px = &frame.bgra[(y * w + x) * 4..][..3];
             let off = px.iter().zip(color).any(|(a, b)| a.abs_diff(*b) > 8);
             assert!(!off, "píxel ({},{}): {:?} en vez de {:?}", x, y, px, color);
         }
@@ -1020,7 +1022,7 @@ mod tests {
             let frames = dec.decode(unit, i as u32 * 16, &|| false).unwrap();
             // Un cuadro por paquete: si el decodificador retuviera alguno, sería retraso añadido
             assert_eq!(frames.len(), 1, "cuadro {}", i);
-            assert_quadrants(&frames[0], &CLIP_COLORS[i]);
+            assert_quadrants(&frames[0], (130, 98), &CLIP_COLORS[i]);
             dec.recycle(frames.into_iter().next().unwrap().bgra);
         }
     }
@@ -1035,150 +1037,43 @@ mod tests {
         assert!(dec.decode(&units[2], 32, &|| true).unwrap().is_empty());
         let frames = dec.decode(&units[3], 48, &|| false).unwrap();
         assert_eq!(frames.len(), 1);
-        assert_quadrants(&frames[0], &CLIP_COLORS[3]);
-    }
-
-    // DIAG-INICIO (temporal)
-    unsafe fn diag_attempt(dec: &H264Decoder) -> HResult {
-        let mut info = MftOutputStreamInfo { dw_flags: 0, cb_size: 0, cb_alignment: 0 };
-        mft_get_output_stream_info(dec.mft, 0, &mut info);
-        let mut sample = null_mut();
-        if info.dw_flags & 0x300 == 0 {
-            sample = create_empty_sample(info.cb_size.max(1024 * 1024)).unwrap();
-        }
-        let mut out = MftOutputDataBuffer { dw_stream_id: 0, p_sample: sample, dw_status: 0, p_events: null_mut() };
-        let mut status = 0;
-        let hr = mft_process_output(dec.mft, 0, 1, &mut out, &mut status);
-        com_release(out.p_events);
-        com_release(out.p_sample);
-        hr
-    }
-
-    unsafe fn diag(name: &str, clip: &[u8], low: bool, threads: Option<u32>, load: bool, pace_ms: u64) {
-        use std::time::{Duration, Instant};
-        CoInitializeEx(null_mut(), 0);
-        MFStartup(MF_VERSION, 1);
-        let mut mft = null_mut();
-        CoCreateInstance(&CLSID_CMS_H264_DECODER_MFT, null_mut(), 1, &IID_IMF_TRANSFORM, &mut mft);
-        let threads_key = Guid { data1: 0x9561C3E8, data2: 0xEA9E, data3: 0x4435, data4: [0x9B, 0x1E, 0xA9, 0x3E, 0x69, 0x18, 0x94, 0xD8] };
-        let mut a = null_mut();
-        mft_get_attributes(mft, &mut a);
-        let h1 = if low { attrs_set_uint32(a, &CODECAPI_AV_LOW_LATENCY_MODE, 1) } else { 1 };
-        let h2 = threads.map_or(1, |t| attrs_set_uint32(a, &threads_key, t));
-        let (mut v1, mut v2) = (99, 99);
-        attrs_get_uint32(a, &CODECAPI_AV_LOW_LATENCY_MODE, &mut v1);
-        attrs_get_uint32(a, &threads_key, &mut v2);
-        let mut t = null_mut();
-        MFCreateMediaType(&mut t);
-        attrs_set_guid(t, &MF_MT_MAJOR_TYPE, &MF_MEDIA_TYPE_VIDEO);
-        attrs_set_guid(t, &MF_MT_SUBTYPE, &MF_VIDEO_FORMAT_H264);
-        mft_set_input_type(mft, 0, t, 0);
-        let mut dec = H264Decoder {
-            mft, coded_width: 0, coded_height: 0, display_width: 0, display_height: 0, stride: 0,
-            pixel_format: PixelFormat::Nv12, com_inited: true, mf_started: true, spare: Vec::new(),
-        };
-        dec.configure_output_type().unwrap();
-        mft_process_message(mft, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
-        mft_process_message(mft, MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
-
-        let units = access_units(clip);
-        let (mut now, mut late, mut never, mut extra) = (0, 0, 0, 0);
-        let (mut delays, mut inputs, mut trace) = (Vec::new(), Vec::new(), String::new());
-        let start = Instant::now();
-        for (i, u) in units.iter().enumerate() {
-            let due = Duration::from_millis(pace_ms * i as u64);
-            while start.elapsed() < due {
-                std::thread::sleep(Duration::from_micros(300));
-            }
-            let s = create_input_sample(u, i as u32 * 16).unwrap();
-            let t = Instant::now();
-            let hi = mft_process_input(mft, 0, s, 0);
-            com_release(s);
-            inputs.push(t.elapsed().as_secs_f64() * 1e3);
-            if hi != 0 {
-                trace += &format!("[{} in {:08X}]", i, hi);
-            }
-            let (mut tries, mut got) = (0, 0);
-            loop {
-                let hr = diag_attempt(&dec);
-                if hr == 0 {
-                    got += 1;
-                    if got > 1 {
-                        extra += 1;
-                    } else {
-                        if tries == 0 { now += 1 } else { late += 1 }
-                        delays.push(t.elapsed().as_secs_f64() * 1e3);
-                    }
-                } else if hr == MF_E_TRANSFORM_STREAM_CHANGE {
-                    trace += &format!("[{} cambio]", i);
-                    dec.configure_output_type().unwrap();
-                } else if hr == MF_E_TRANSFORM_NEED_MORE_INPUT {
-                    if got > 0 {
-                        break;
-                    }
-                    if t.elapsed() > Duration::from_millis(40) {
-                        never += 1;
-                        trace += &format!("[{} nunca]", i);
-                        break;
-                    }
-                    tries += 1;
-                    std::thread::sleep(Duration::from_micros(200));
-                } else {
-                    trace += &format!("[{} out {:08X}]", i, hr);
-                    break;
-                }
-            }
-            if tries > 0 && got > 0 {
-                trace += &format!("[{} tarde {} intentos {:.1}ms]", i, tries, t.elapsed().as_secs_f64() * 1e3);
-            }
-        }
-        let pct = |v: &mut Vec<f64>, q: f64| { v.sort_by(f64::total_cmp); v.get(((v.len() as f64 - 1.0) * q) as usize).copied().unwrap_or(-1.0) };
-        println!(
-            "DIAG {:<16} baja={}({:X}->{}) hilos={:?}({:X}->{}) carga={} | {} paquetes: al instante {}, tarde {}, nunca {}, extra {} | salida ms p50 {:.1} p95 {:.1} max {:.1} | entrada ms p50 {:.1} max {:.1} | {}",
-            name, low, h1, v1, threads, h2, v2, load, units.len(), now, late, never, extra,
-            pct(&mut delays, 0.5), pct(&mut delays, 0.95), pct(&mut delays, 1.0), pct(&mut inputs, 0.5), pct(&mut inputs, 1.0),
-            trace.chars().take(260).collect::<String>()
-        );
-        com_release(a);
+        assert_quadrants(&frames[0], (130, 98), &CLIP_COLORS[3]);
     }
 
     #[test]
-    fn zz_diag_h264() {
-        if std::env::var("DIAG_H264").is_err() {
-            return;
-        }
-        let cores = std::thread::available_parallelism().unwrap().get();
-        println!("DIAG nucleos {}", cores);
-        let clips: [(&str, &[u8]); 4] = [
-            ("chico", include_bytes!("testdata/quadrants.h264")),
-            ("chico sin VUI", include_bytes!("testdata/diag_small_novui.h264")),
-            ("grande", include_bytes!("testdata/diag_big.h264")),
-            ("grande sin VUI", include_bytes!("testdata/diag_big_novui.h264")),
-        ];
-        for load in [false, true] {
-            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let busy: Vec<_> = (0..if load { cores } else { 0 })
-                .map(|_| {
-                    let stop = stop.clone();
-                    std::thread::spawn(move || {
-                        while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                            std::hint::spin_loop();
-                        }
-                    })
-                })
-                .collect();
-            for (name, clip) in clips {
-                for (low, threads) in [(true, None), (true, Some(1)), (true, Some(2)), (false, None)] {
-                    for _ in 0..2 {
-                        unsafe { diag(name, clip, low, threads, load, 16) };
+    fn first_image_after_connecting_or_turning_is_never_held_back() {
+        // Con todos los núcleos ocupados es cuando el decodificador contestaba antes de tiempo
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+        std::thread::scope(|scope| {
+            for _ in 0..cores {
+                scope.spawn(|| {
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        std::hint::spin_loop();
                     }
-                }
+                });
             }
+            let result = std::panic::catch_unwind(|| {
+                let upright = &access_units(CLIP)[0];
+                let turned = &access_units(include_bytes!("testdata/quadrants_turned.h264"))[0];
+                for round in 0..25 {
+                    let mut dec = H264Decoder::new().unwrap();
+                    let frames = dec.decode(upright, 0, &|| false).unwrap();
+                    assert_eq!(frames.len(), 1, "al conectar (vuelta {})", round);
+                    assert_quadrants(&frames[0], (130, 98), &CLIP_COLORS[0]);
+                    // El iPhone gira: formato nuevo a mitad de la sesión
+                    dec.flush();
+                    let frames = dec.decode(turned, 16, &|| false).unwrap();
+                    assert_eq!(frames.len(), 1, "al girar (vuelta {})", round);
+                    assert_quadrants(&frames[0], (98, 130), &[BLUE, RED, WHITE, GREEN]);
+                }
+            });
             stop.store(true, std::sync::atomic::Ordering::Relaxed);
-            busy.into_iter().for_each(|b| b.join().unwrap());
-        }
+            if let Err(e) = result {
+                std::panic::resume_unwind(e);
+            }
+        });
     }
-    // DIAG-FIN
 
     #[test]
     fn fast_nv12_conversion_matches_reference_exactly() {
