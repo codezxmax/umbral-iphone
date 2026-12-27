@@ -10,7 +10,7 @@ Cualquier programa en **Python, JavaScript/Node.js, C#, Go, Java, C++, PowerShel
 
 | Método | Ruta | Descripción |
 | :--- | :--- | :--- |
-| `GET` | `/api/status` | Devuelve JSON con resolución, FPS, volumen, rotación, filtros, modo fantasma, IP, etc. |
+| `GET` | `/api/status` | Devuelve JSON con resolución, FPS, volumen, rotación, filtros, modo fantasma, IP, versión, etc. |
 | `GET` | `/api/frame.bmp` | Devuelve el fotograma actual del iPhone en resolución completa (`image/bmp`). |
 | `GET` / `POST` | `/api/cmd?<params>` | Ejecuta uno o varios comandos en vivo y devuelve el estado actualizado. |
 
@@ -32,6 +32,9 @@ Cualquier programa en **Python, JavaScript/Node.js, C#, Go, Java, C++, PowerShel
 - `close=1` — Cierra Umbral iPhone
 
 La respuesta llega cuando los cambios ya se aplicaron: `status` trae el estado nuevo. Un parámetro desconocido o con un valor no válido (por ejemplo `pin=off`) se ignora y no suma en `applied`.
+
+### Campo `problem` de `/api/status`
+Dice qué impide usar la app, o `null` si todo está en orden: `port` (el puerto 7000 está ocupado), `decoder`, `no_fairplay`, `bad_fairplay`, `discovery` (no se pudo anunciar en la red), `firewall` (Windows bloquea al iPhone), `fairplay_session` o `no_ffmpeg` (sin sonido).
 
 ### Quién puede usar la API
 - **Programas de este PC** (Python, C#, Go, curl, PowerShell...): sin restricciones.

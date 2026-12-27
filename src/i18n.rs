@@ -106,6 +106,11 @@ impl Lang {
 pub struct Strings {
     pub waiting_status: &'static str,
     pub no_fairplay: &'static str,
+    pub act_fairplay: &'static str,
+    pub toast_fairplay_bad: &'static str,
+    pub firewall_blocked: &'static str,
+    pub act_firewall: &'static str,
+    pub toast_firewall_denied: &'static str,
     pub no_ffmpeg: &'static str,
     pub toast_no_ffmpeg: &'static str,
     pub toast_no_audio: &'static str,
@@ -197,7 +202,12 @@ pub fn tr(lang: Lang) -> &'static Strings {
 
 static ES: Strings = Strings {
     waiting_status: "AirPlay listo — esperando iPhone...",
-    no_fairplay: "Falta fairplay.dll: el iPhone no podrá conectar. Cópiala junto al .exe y reinicia.",
+    no_fairplay: "Falta fairplay.dll: sin ella el iPhone no puede conectar.",
+    act_fairplay: "Elegir fairplay.dll...",
+    toast_fairplay_bad: "Ese archivo no sirve como fairplay.dll",
+    firewall_blocked: "El Firewall de Windows está bloqueando a tu iPhone: se queda conectando sin fin.",
+    act_firewall: "Permitir en el Firewall",
+    toast_firewall_denied: "No se cambió el Firewall",
     no_ffmpeg: "AirPlay listo, pero sin audio: falta ffmpeg.",
     toast_no_ffmpeg: "Sin audio: falta ffmpeg",
     toast_no_audio: "Sin audio",
@@ -269,7 +279,12 @@ static ES: Strings = Strings {
 
 static EN: Strings = Strings {
     waiting_status: "AirPlay ready — waiting for iPhone...",
-    no_fairplay: "fairplay.dll is missing: the iPhone can't connect. Copy it next to the .exe and restart.",
+    no_fairplay: "fairplay.dll is missing: the iPhone can't connect without it.",
+    act_fairplay: "Choose fairplay.dll...",
+    toast_fairplay_bad: "That file is not a valid fairplay.dll",
+    firewall_blocked: "Windows Firewall is blocking your iPhone: it will keep connecting forever.",
+    act_firewall: "Allow in the Firewall",
+    toast_firewall_denied: "The Firewall was not changed",
     no_ffmpeg: "AirPlay ready, but no audio: ffmpeg is missing.",
     toast_no_ffmpeg: "No audio: ffmpeg is missing",
     toast_no_audio: "No audio",
@@ -341,7 +356,12 @@ static EN: Strings = Strings {
 
 static PT: Strings = Strings {
     waiting_status: "AirPlay pronto — aguardando iPhone...",
-    no_fairplay: "Falta fairplay.dll: o iPhone não conseguirá conectar. Copie-a para junto do .exe e reinicie.",
+    no_fairplay: "Falta a fairplay.dll: sem ela o iPhone não consegue conectar.",
+    act_fairplay: "Escolher fairplay.dll...",
+    toast_fairplay_bad: "Esse arquivo não serve como fairplay.dll",
+    firewall_blocked: "O Firewall do Windows está bloqueando seu iPhone: ele fica conectando sem parar.",
+    act_firewall: "Permitir no Firewall",
+    toast_firewall_denied: "O Firewall não foi alterado",
     no_ffmpeg: "AirPlay pronto, mas sem áudio: falta o ffmpeg.",
     toast_no_ffmpeg: "Sem áudio: falta o ffmpeg",
     toast_no_audio: "Sem áudio",
@@ -413,7 +433,12 @@ static PT: Strings = Strings {
 
 static FR: Strings = Strings {
     waiting_status: "AirPlay prêt — en attente d'un iPhone...",
-    no_fairplay: "fairplay.dll manquante : l'iPhone ne pourra pas se connecter. Copiez-la près du .exe et relancez.",
+    no_fairplay: "fairplay.dll est introuvable : l'iPhone ne peut pas se connecter sans elle.",
+    act_fairplay: "Choisir fairplay.dll...",
+    toast_fairplay_bad: "Ce n'est pas un fairplay.dll valide",
+    firewall_blocked: "Le pare-feu Windows bloque votre iPhone : la connexion n'aboutit jamais.",
+    act_firewall: "Autoriser (pare-feu)",
+    toast_firewall_denied: "Le pare-feu n'a pas été modifié",
     no_ffmpeg: "AirPlay prêt, mais sans son : ffmpeg manquant.",
     toast_no_ffmpeg: "Pas de son : ffmpeg manquant",
     toast_no_audio: "Pas de son",
@@ -485,7 +510,12 @@ static FR: Strings = Strings {
 
 static DE: Strings = Strings {
     waiting_status: "AirPlay bereit — warte auf iPhone...",
-    no_fairplay: "fairplay.dll fehlt: Das iPhone kann sich nicht verbinden. Neben die .exe kopieren und neu starten.",
+    no_fairplay: "fairplay.dll fehlt: Ohne sie kann sich das iPhone nicht verbinden.",
+    act_fairplay: "fairplay.dll wählen...",
+    toast_fairplay_bad: "Das ist keine gültige fairplay.dll",
+    firewall_blocked: "Die Windows-Firewall blockiert dein iPhone: Es verbindet sich endlos.",
+    act_firewall: "In Firewall zulassen",
+    toast_firewall_denied: "Die Firewall wurde nicht geändert",
     no_ffmpeg: "AirPlay bereit, aber ohne Ton: ffmpeg fehlt.",
     toast_no_ffmpeg: "Kein Ton: ffmpeg fehlt",
     toast_no_audio: "Kein Ton",
@@ -557,7 +587,12 @@ static DE: Strings = Strings {
 
 static IT: Strings = Strings {
     waiting_status: "AirPlay pronto — in attesa di iPhone...",
-    no_fairplay: "Manca fairplay.dll: l'iPhone non potrà connettersi. Copiala accanto al .exe e riavvia.",
+    no_fairplay: "Manca fairplay.dll: senza, l'iPhone non può connettersi.",
+    act_fairplay: "Scegli fairplay.dll...",
+    toast_fairplay_bad: "Questo non è un fairplay.dll valido",
+    firewall_blocked: "Il firewall di Windows blocca il tuo iPhone: resta in connessione all'infinito.",
+    act_firewall: "Consenti nel firewall",
+    toast_firewall_denied: "Il firewall non è stato modificato",
     no_ffmpeg: "AirPlay pronto, ma senza audio: manca ffmpeg.",
     toast_no_ffmpeg: "Senza audio: manca ffmpeg",
     toast_no_audio: "Senza audio",
@@ -629,7 +664,12 @@ static IT: Strings = Strings {
 
 static JA: Strings = Strings {
     waiting_status: "AirPlay 待機中 — iPhone を接続してください...",
-    no_fairplay: "fairplay.dll がないため iPhone は接続できません。.exe と同じ場所に置いて再起動してください。",
+    no_fairplay: "fairplay.dll がありません。これがないと iPhone は接続できません。",
+    act_fairplay: "fairplay.dll を選択...",
+    toast_fairplay_bad: "有効な fairplay.dll ではありません",
+    firewall_blocked: "Windows ファイアウォールが iPhone をブロックしているため、接続中のまま進みません。",
+    act_firewall: "ファイアウォールで許可",
+    toast_firewall_denied: "ファイアウォールは変更されていません",
     no_ffmpeg: "AirPlay 準備完了（音声なし: ffmpeg が必要）",
     toast_no_ffmpeg: "音声なし: ffmpeg が必要",
     toast_no_audio: "音声なし",
@@ -701,7 +741,12 @@ static JA: Strings = Strings {
 
 static ZH: Strings = Strings {
     waiting_status: "AirPlay 就绪 — 等待 iPhone 连接...",
-    no_fairplay: "缺少 fairplay.dll，iPhone 无法连接。请将其放在 .exe 旁边并重新启动。",
+    no_fairplay: "缺少 fairplay.dll：没有它 iPhone 无法连接。",
+    act_fairplay: "选择 fairplay.dll...",
+    toast_fairplay_bad: "这不是有效的 fairplay.dll",
+    firewall_blocked: "Windows 防火墙正在阻止你的 iPhone，会一直停在连接中。",
+    act_firewall: "在防火墙中允许",
+    toast_firewall_denied: "防火墙未更改",
     no_ffmpeg: "AirPlay 已就绪，但没有声音：缺少 ffmpeg。",
     toast_no_ffmpeg: "没有声音：缺少 ffmpeg",
     toast_no_audio: "没有声音",
@@ -792,6 +837,12 @@ mod tests {
             for (text, holes) in [
                 (s.st_connected, 1),
                 (s.err_fairplay, 1),
+                (s.toast_fairplay_bad, 0),
+                (s.no_fairplay, 0),
+                (s.act_fairplay, 0),
+                (s.firewall_blocked, 0),
+                (s.act_firewall, 0),
+                (s.toast_firewall_denied, 0),
                 (s.err_decoder, 1),
                 (s.err_discovery, 1),
                 (s.err_port, 2),

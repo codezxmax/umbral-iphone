@@ -30,8 +30,8 @@ Toda la pila de red, criptografía, decodificación de video, audio y ventana gr
 
 > [!TIP]
 > Si solo quieres usar la aplicación sin compilar código, entra a [**Releases**](https://github.com/codezxmax/umbral-iphone/releases/latest) *(se actualiza automáticamente con cada mejora)*:
-> - **`Umbral-iPhone-Setup.exe`** *(Recomendado)* — Instalador oficial para Windows con acceso directo en Escritorio/Menú Inicio, desinstalador y configuración automática del Firewall.
-> - **`Umbral-iPhone-Windows-x64.zip`** — Versión portable lista para descomprimir y usar.
+> - **`Umbral-iPhone-Setup.exe`** *(Recomendado)* — Instalador oficial para Windows con el sonido incluido, acceso directo en Escritorio/Menú Inicio, desinstalador y configuración automática del Firewall.
+> - **`Umbral-iPhone-Windows-x64.zip`** — Versión portable, también con el sonido incluido.
 
 ---
 
@@ -73,8 +73,15 @@ Al abrirse, **Umbral iPhone** expone una **API local HTTP/JSON** en `http://127.
 3. En tu iPhone, desliza el **Centro de Control** → toca **Duplicar pantalla** → selecciona **Umbral iPhone**.
 
 > [!NOTE]
-> **Sobre FairPlay (`/fp-setup`)**: este repositorio público contiene exclusivamente código original bajo licencia MIT y no distribuye tablas DRM propietarias de Apple. Para completar el handshake FairPlay de iOS, coloca tu biblioteca `fairplay.dll` compatible con la interfaz C documentada en [`fairplay_abi.h`](fairplay_abi.h) en la misma carpeta que `umbral-iphone.exe` (o indícala con `--fairplay ruta\a\fairplay.dll`).  
-> Para reproducir audio AAC-ELD en Windows, asegúrate de tener `ffmpeg.exe` en la misma carpeta que `umbral-iphone.exe` o disponible en el `PATH`.
+> **Sobre `fairplay.dll`**: iOS la exige para conectar, y no viene incluida: este repositorio público contiene exclusivamente código original bajo licencia MIT y no distribuye tablas DRM propietarias de Apple. Debe cumplir la interfaz C documentada en [`fairplay_abi.h`](fairplay_abi.h).
+> - El **instalador** te la pide y la guarda por ti. Al actualizar, la conserva.
+> - Si falta, la app muestra el botón **Elegir fairplay.dll...** y empieza a funcionar en cuanto la eliges, sin reiniciar.
+> - También puedes copiarla junto a `umbral-iphone.exe`, o indicarla con `--fairplay ruta\a\fairplay.dll`.
+
+### Si el iPhone se queda conectando
+La app te dice en pantalla qué ocurre. Lo más común es que el **Firewall de Windows** la tenga bloqueada, algo que pasa al cerrar el aviso que aparece la primera vez: el iPhone ve el PC, pero no logra entrar. Aparece el botón **Permitir en el Firewall**, que lo corrige con permiso de administrador; reinstalar con el Setup también lo arregla.
+
+Si la app dice "AirPlay listo" y aun así no conecta, revisa que ambos estén en la misma red Wi-Fi (no en la de invitados) y que un antivirus con firewall propio no la esté bloqueando.
 
 ---
 
@@ -113,6 +120,7 @@ flowchart LR
 | Módulo | Responsabilidad |
 | :--- | :--- |
 | [`src/mdns.rs`](src/mdns.rs) | Responder mDNS / DNS-SD (`_airplay._tcp` y `_raop._tcp`) en todas las interfaces de red, con `SO_REUSEADDR` vía WinSock2 |
+| [`src/firewall.rs`](src/firewall.rs) | Detecta si el Firewall de Windows bloquea la app y lo corrige con permiso del usuario |
 | [`src/net.rs`](src/net.rs) | Espera de sockets con `WSAPoll`, lectura TCP sin pérdida de datos parciales y lista de interfaces IPv4 |
 | [`src/crypto.rs`](src/crypto.rs) | Implementación desde cero de **SHA-512, AES-128-CTR, AES-128-CBC, X25519 y Ed25519** (verificada con vectores NIST/RFC) |
 | [`src/bplist.rs`](src/bplist.rs) | Parser y serializador de **Apple Binary Plist (`bplist00`)** |
@@ -140,7 +148,14 @@ cargo build --release
 
 El binario optimizado se genera en `target\release\umbral-iphone.exe`.
 
-Para correr también las pruebas que abren una ventana y puertos locales (las mismas del CI): `cargo test -- --include-ignored`.
+Para correr también las pruebas que abren una ventana y puertos locales (las mismas del CI): `cargo test -- --include-ignored`. Una de ellas cambia reglas del Firewall, y necesita una consola de administrador.
+
+### Instalador
+
+`installer\umbral-iphone.iss` se compila con [Inno Setup 6](https://jrsoftware.org/isinfo.php). Dos piezas opcionales entran solas si existen:
+
+- **`dist_ffmpeg\ffmpeg.exe`** — el sonido. La genera [`installer/ffmpeg/build.sh`](installer/ffmpeg/build.sh) (Linux o WSL): un FFmpeg de 2,6 MB, bajo licencia LGPL, que solo decodifica el audio del iPhone.
+- **`fairplay.dll`**, en la raíz del proyecto — para un instalador completo destinado a **tus propios equipos**. Git la ignora, así que nunca llega al instalador público.
 
 ### Opciones de línea de comandos
 

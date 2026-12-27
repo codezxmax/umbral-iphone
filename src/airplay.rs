@@ -11,10 +11,10 @@ use crate::fairplay::FairPlayProvider;
 use crate::net::{self, Activity, SocketProbe};
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::os::windows::io::AsRawSocket;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -26,15 +26,16 @@ const DEAD_SESSION: Duration = Duration::from_secs(30);
 /// Si además hay otra conexión esperando turno, se libera antes.
 const DEAD_IF_SAME_PHONE_WAITS: Duration = Duration::from_millis(3500);
 const DEAD_IF_OTHER_WAITS: Duration = Duration::from_secs(6);
-/// Conexión sin video ni audio (solo consultas) que retiene el turno de otra.
+/// Sesión que aún no abrió video ni audio y calla mientras otra espera.
 const IDLE_IF_OTHER_WAITS: Duration = Duration::from_secs(2);
+/// Conexiones abiertas a la vez. De sobra para todos los aparatos Apple de una casa.
+const MAX_GUESTS: usize = 64;
 
 type EventSink = Arc<dyn Fn(AirPlayEvent) + Send + Sync>;
 
 pub struct AirPlayConfig {
     /// Compartido con mDNS, que puede ajustarlo si otro equipo ya usa el mismo nombre.
     pub service_name: Arc<Mutex<String>>,
-    pub control_port: u16,
     pub video_port: u16,
     pub mac_colon: String,
     pub pi_uuid: String,
@@ -42,6 +43,11 @@ pub struct AirPlayConfig {
     pub audio_delay_ms: Arc<AtomicU32>,
     pub local_volume_pct: Arc<AtomicU32>,
     pub muted: Arc<AtomicBool>,
+    /// Está todo lo necesario para duplicar pantalla. Mientras no, se rechaza al iPhone al instante
+    /// en vez de dejarlo esperando.
+    pub ready: Arc<AtomicBool>,
+    /// Ya entró una conexión de otro equipo: la red y el Firewall la dejan pasar.
+    pub reached: Arc<AtomicBool>,
 }
 
 #[derive(Debug)]
@@ -184,74 +190,194 @@ impl MediaStreams {
     }
 }
 
-/// Estado del servidor común a todas las conexiones.
-struct ServerCtx<'a> {
+const AUDIO_DATA_PORT: u16 = 7011;
+const AUDIO_CTRL_PORT: u16 = 7012;
+
+/// Abre el puerto de control. Conviene hacerlo antes que nada: desde que el iPhone ve este PC, ya
+/// puede conectar, y lo que llegue antes de tiempo espera en la cola de Windows.
+pub fn listen(port: u16) -> io::Result<TcpListener> {
+    let listener = TcpListener::bind(("0.0.0.0", port))?;
+    listener.set_nonblocking(true)?;
+    Ok(listener)
+}
+
+/// Conexión que pidió empezar una sesión y pasa al hilo que maneja FairPlay, el video y el audio.
+struct Handoff {
+    stream: TcpStream,
+    peer: SocketAddr,
+    parser: RequestParser,
+    session: SessionState,
+    /// La petición con la que empieza, aún sin contestar.
+    first: ControlRequest,
+}
+
+impl Handoff {
+    /// El iPhone se cansó de esperar y cerró. (No manda nada más mientras espera la respuesta.)
+    fn hung_up(&self) -> bool {
+        net::wait_one(self.stream.as_raw_socket(), Duration::ZERO).unwrap_or(true)
+            && !matches!(self.stream.peek(&mut [0]), Ok(n) if n > 0)
+    }
+}
+
+/// Recibe todas las conexiones, cada una en su hilo.
+///
+/// Los aparatos Apple de la casa consultan `/info` y dejan la conexión abierta: si se atendiera de a
+/// una, cada iPad o Mac haría esperar al iPhone que quiere duplicar pantalla.
+pub struct FrontDesk {
+    sessions: mpsc::Receiver<Handoff>,
+    thread: JoinHandle<()>,
+}
+
+impl FrontDesk {
+    pub fn open(listener: TcpListener, cfg: Arc<AirPlayConfig>, running: Arc<AtomicBool>) -> Self {
+        let (to_session, sessions) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let mut guests: Vec<JoinHandle<()>> = Vec::new();
+            while running.load(Ordering::Relaxed) {
+                let Some((stream, peer)) = accept_control(&listener) else {
+                    if net::wait_one(listener.as_raw_socket(), Duration::from_millis(250)).is_err() {
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    continue;
+                };
+                if !cfg.reached.load(Ordering::Relaxed) && !is_this_computer(peer.ip()) {
+                    cfg.reached.store(true, Ordering::Relaxed);
+                }
+                guests.retain(|g| !g.is_finished());
+                if guests.len() >= MAX_GUESTS {
+                    continue;
+                }
+                let (cfg, running, to_session) = (cfg.clone(), running.clone(), to_session.clone());
+                guests.push(std::thread::spawn(move || {
+                    if let Err(e) = greet(stream, peer, &cfg, &running, &to_session) {
+                        eprintln!("[AirPlay] Conexión con {} terminada: {}", peer, e);
+                    }
+                }));
+            }
+            for g in guests {
+                let _ = g.join();
+            }
+        });
+        Self { sessions, thread }
+    }
+
+    /// Atiende las sesiones, de a una, hasta que la app se cierre.
+    pub fn run_sessions(
+        self,
+        cfg: &AirPlayConfig,
+        mut fairplay: Box<dyn FairPlayProvider>,
+        running: &Arc<AtomicBool>,
+        on_event: &EventSink,
+    ) -> io::Result<()> {
+        let mut media = MediaStreams::open(cfg.video_port)?;
+        let ctx = SessionCtx { cfg, sessions: &self.sessions, running, on_event };
+        let mut waiting: Option<Handoff> = None;
+
+        while running.load(Ordering::Relaxed) {
+            let next = waiting.take();
+            let Some(next) = next.or_else(|| self.sessions.recv_timeout(Duration::from_millis(250)).ok()) else {
+                continue;
+            };
+            if next.hung_up() {
+                continue;
+            }
+            let peer = next.peer;
+            on_event(AirPlayEvent::ClientConnected(peer.to_string()));
+            if next.session.ecdh_secret.is_some() {
+                on_event(AirPlayEvent::PairVerified);
+            }
+            fairplay.reset();
+
+            // Un mensaje inesperado nunca debe dejar el receptor fuera de servicio.
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run_session(next, &ctx, fairplay.as_mut(), &mut media, &mut waiting)
+            }));
+            match result {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => eprintln!("[AirPlay] Sesión con {} terminada: {}", peer, e),
+                Err(_) => eprintln!("[AirPlay] Error interno atendiendo a {}; se cierra esa sesión", peer),
+            }
+
+            media.stop_all();
+            on_event(AirPlayEvent::ClientDisconnected);
+        }
+
+        if let Some(h) = media.retiring_audio.take() {
+            let _ = h.join();
+        }
+        self.close();
+        Ok(())
+    }
+
+    /// Deja de atender sesiones: suelta a quien esperaba una y, cuando la app termina, cierra el resto.
+    pub fn close(self) {
+        drop(self.sessions);
+        let _ = self.thread.join();
+    }
+}
+
+/// Lo que necesita una sesión del servidor.
+struct SessionCtx<'a> {
     cfg: &'a AirPlayConfig,
-    listener: &'a TcpListener,
+    sessions: &'a mpsc::Receiver<Handoff>,
     running: &'a Arc<AtomicBool>,
     on_event: &'a EventSink,
 }
 
-const AUDIO_DATA_PORT: u16 = 7011;
-const AUDIO_CTRL_PORT: u16 = 7012;
-
-type Peer = (TcpStream, SocketAddr);
-
-/// Inicia el servidor de control AirPlay en `0.0.0.0:<control_port>`.
-pub fn run_airplay_server(
-    cfg: Arc<AirPlayConfig>,
-    mut fairplay: Box<dyn FairPlayProvider>,
-    running: Arc<AtomicBool>,
-    on_event: EventSink,
-) -> io::Result<()> {
-    let listener = TcpListener::bind(("0.0.0.0", cfg.control_port))?;
-    listener.set_nonblocking(true)?;
-    let mut media = MediaStreams::open(cfg.video_port)?;
-    let ctx = ServerCtx {
-        cfg: &cfg,
-        listener: &listener,
-        running: &running,
-        on_event: &on_event,
-    };
-    let mut waiting: Option<Peer> = None;
-
-    while running.load(Ordering::Relaxed) {
-        let Some((stream, peer)) = waiting.take().or_else(|| accept_control(&listener)) else {
-            if net::wait_one(listener.as_raw_socket(), Duration::from_millis(250)).is_err() {
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            continue;
-        };
-
-        on_event(AirPlayEvent::ClientConnected(peer.to_string()));
-        fairplay.reset();
-
-        // Un mensaje inesperado nunca debe dejar el receptor fuera de servicio.
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            handle_control_connection(stream, peer, &ctx, fairplay.as_mut(), &mut media, &mut waiting)
-        }));
-        match result {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => eprintln!("[AirPlay] Conexión con {} terminada: {}", peer, e),
-            Err(_) => eprintln!("[AirPlay] Error interno atendiendo a {}; se cierra esa conexión", peer),
-        }
-
-        media.stop_all();
-        on_event(AirPlayEvent::ClientDisconnected);
-    }
-
-    if let Some(h) = media.retiring_audio.take() {
-        let _ = h.join();
-    }
-    Ok(())
-}
-
-fn accept_control(listener: &TcpListener) -> Option<Peer> {
+fn accept_control(listener: &TcpListener) -> Option<(TcpStream, SocketAddr)> {
     let (stream, peer) = listener.accept().ok()?;
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_nodelay(true);
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     Some((stream, peer))
+}
+
+fn is_this_computer(ip: IpAddr) -> bool {
+    ip.is_loopback() || net::list_ipv4_ifaces().iter().any(|i| IpAddr::V4(i.ip) == ip)
+}
+
+/// Contesta lo que no compite con nadie (información y verificación) hasta que la conexión pide
+/// empezar una sesión. FairPlay y los puertos de video y audio son uno solo: ahí pasa a su hilo.
+fn greet(
+    mut stream: TcpStream,
+    peer: SocketAddr,
+    cfg: &AirPlayConfig,
+    running: &AtomicBool,
+    to_session: &mpsc::Sender<Handoff>,
+) -> io::Result<()> {
+    let mut parser = RequestParser::default();
+    let mut session = SessionState::default();
+    let mut last_data = Instant::now();
+    let mut chunk = [0u8; 16 * 1024];
+
+    while running.load(Ordering::Relaxed) && last_data.elapsed() < DEAD_SESSION {
+        let Some(req) = parser.next()? else {
+            if net::wait_one(stream.as_raw_socket(), Duration::from_millis(250))? {
+                match stream.read(&mut chunk) {
+                    Ok(0) => return Ok(()),
+                    Ok(n) => {
+                        last_data = Instant::now();
+                        parser.feed(&chunk[..n]);
+                    }
+                    Err(e) if net::is_transient(&e) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            continue;
+        };
+        println!("[AirPlay] {} {} ({} bytes) de {}", req.method, req.path, req.body.len(), peer);
+
+        if req.path != "/fp-setup" && req.method != "SETUP" {
+            answer_common(&mut stream, &req, cfg, &mut session)?;
+        } else if cfg.ready.load(Ordering::Relaxed) {
+            // Si la sesión ya no existe (la app se cierra), la conexión se suelta sola
+            let _ = to_session.send(Handoff { stream, peer, parser, session, first: req });
+            return Ok(());
+        } else {
+            reply(&mut stream, &req, 501, "Not Implemented", None, &[])?;
+        }
+    }
+    Ok(())
 }
 
 struct ControlRequest {
@@ -326,17 +452,18 @@ impl RequestParser {
     }
 }
 
-fn write_response(
+const PLIST: Option<&str> = Some("application/x-apple-binary-plist");
+const BINARY: Option<&str> = Some("application/octet-stream");
+
+fn reply(
     stream: &mut TcpStream,
-    protocol: &str,
+    req: &ControlRequest,
     status_code: u16,
     status_text: &str,
-    cseq: Option<&str>,
     content_type: Option<&str>,
-    extra_headers: &[(&str, &str)],
     body: &[u8],
 ) -> io::Result<()> {
-    let proto = if protocol.starts_with("HTTP/") {
+    let proto = if req.protocol.starts_with("HTTP/") {
         "HTTP/1.1"
     } else {
         "RTSP/1.0"
@@ -345,14 +472,16 @@ fn write_response(
         "{} {} {}\r\nServer: AirTunes/220.68\r\n",
         proto, status_code, status_text
     );
-    if let Some(seq) = cseq {
+    if let Some(seq) = req.headers.get("cseq") {
         head.push_str(&format!("CSeq: {}\r\n", seq));
     }
     if let Some(ct) = content_type {
         head.push_str(&format!("Content-Type: {}\r\n", ct));
     }
-    for (k, v) in extra_headers {
-        head.push_str(&format!("{}: {}\r\n", k, v));
+    if req.method == "OPTIONS" {
+        head.push_str(
+            "Public: ANNOUNCE, SETUP, RECORD, PAUSE, FLUSH, TEARDOWN, OPTIONS, GET_PARAMETER, SET_PARAMETER, POST, GET\r\n",
+        );
     }
     head.push_str(&format!("Content-Length: {}\r\n\r\n", body.len()));
 
@@ -363,17 +492,17 @@ fn write_response(
     stream.flush()
 }
 
-/// Espera la siguiente petición. Devuelve `None` cuando la conexión terminó: porque el iPhone cerró,
+/// Espera la siguiente petición. Devuelve `None` cuando la sesión terminó: porque el iPhone cerró,
 /// porque la app se cierra, o porque dejó de dar señales (Wi-Fi caído) y hay que liberar el turno.
 fn wait_request(
     stream: &mut TcpStream,
     peer: SocketAddr,
     parser: &mut RequestParser,
-    ctx: &ServerCtx,
+    ctx: &SessionCtx,
     media_active: bool,
     activity: &Activity,
     last_request: Instant,
-    waiting: &mut Option<Peer>,
+    waiting: &mut Option<Handoff>,
 ) -> io::Result<Option<ControlRequest>> {
     let mut chunk = [0u8; 16 * 1024];
     while ctx.running.load(Ordering::Relaxed) {
@@ -381,18 +510,14 @@ fn wait_request(
             return Ok(Some(req));
         }
 
-        let own = stream.as_raw_socket();
-        let ready = if waiting.is_none() {
-            let r = net::wait_any([own, ctx.listener.as_raw_socket()], Duration::from_millis(500))?;
-            if r[1] {
-                *waiting = accept_control(ctx.listener);
-            }
-            r[0]
-        } else {
-            net::wait_one(own, Duration::from_millis(100))?
-        };
+        if waiting.as_ref().is_some_and(Handoff::hung_up) {
+            *waiting = None;
+        }
+        if waiting.is_none() {
+            *waiting = ctx.sessions.try_recv().ok();
+        }
 
-        if ready {
+        if net::wait_one(stream.as_raw_socket(), Duration::from_millis(100))? {
             match stream.read(&mut chunk) {
                 Ok(0) => return Ok(None),
                 Ok(n) => {
@@ -406,7 +531,7 @@ fn wait_request(
         }
 
         let limit = match waiting {
-            Some((_, other)) if media_active && other.ip() == peer.ip() => DEAD_IF_SAME_PHONE_WAITS,
+            Some(w) if media_active && w.peer.ip() == peer.ip() => DEAD_IF_SAME_PHONE_WAITS,
             Some(_) if media_active => DEAD_IF_OTHER_WAITS,
             Some(_) if last_request.elapsed() >= IDLE_IF_OTHER_WAITS => Duration::ZERO,
             _ => DEAD_SESSION,
@@ -419,178 +544,74 @@ fn wait_request(
     Ok(None)
 }
 
-fn handle_control_connection(
-    mut stream: TcpStream,
-    peer: SocketAddr,
-    ctx: &ServerCtx,
+/// Peticiones que no dependen de la sesión en curso; las desconocidas se aceptan sin más.
+/// Devuelve `true` si con esta el iPhone terminó de verificarse.
+fn answer_common(
+    stream: &mut TcpStream,
+    req: &ControlRequest,
+    cfg: &AirPlayConfig,
+    session: &mut SessionState,
+) -> io::Result<bool> {
+    let mut verified = false;
+    match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/info") => {
+            reply(stream, req, 200, "OK", PLIST, &bplist::encode(&build_info_plist(cfg)))?;
+        }
+        ("POST", "/pair-setup") => reply(stream, req, 200, "OK", BINARY, &cfg.keypair.public)?,
+        ("POST", "/pair-verify") => match handle_pair_verify(&req.body, &cfg.keypair, session) {
+            Ok((body, done)) => {
+                verified = done;
+                if done {
+                    println!("[AirPlay] Pair-Verify (X25519 + Ed25519) completado con éxito.");
+                }
+                reply(stream, req, 200, "OK", BINARY.filter(|_| !body.is_empty()), &body)?;
+            }
+            Err(e) => {
+                eprintln!("[AirPlay] Error en /pair-verify: {}", e);
+                reply(stream, req, 401, "Unauthorized", None, &[])?;
+            }
+        },
+        ("GET_PARAMETER", _) if String::from_utf8_lossy(&req.body).contains("volume") => {
+            reply(stream, req, 200, "OK", Some("text/parameters"), b"volume: 0.000000\r\n")?;
+        }
+        // OPTIONS, RECORD, POST /feedback, etc.
+        _ => reply(stream, req, 200, "OK", None, &[])?,
+    }
+    Ok(verified)
+}
+
+/// Atiende una sesión de duplicación, de principio a fin.
+fn run_session(
+    start: Handoff,
+    ctx: &SessionCtx,
     fairplay: &mut dyn FairPlayProvider,
     media: &mut MediaStreams,
-    waiting: &mut Option<Peer>,
+    waiting: &mut Option<Handoff>,
 ) -> io::Result<()> {
-    let ServerCtx { cfg, on_event, .. } = *ctx;
-    let mut write_stream = stream.try_clone()?;
-    let mut parser = RequestParser::default();
-    let mut session = SessionState::default();
+    let SessionCtx { cfg, on_event, .. } = *ctx;
+    let Handoff { mut stream, peer, mut parser, mut session, first } = start;
     let activity = Arc::new(Activity::new());
     // Última petición real (los latidos `/feedback` no cuentan)
     let mut last_request = Instant::now();
+    let mut next = Some(first);
 
-    while let Some(req) = wait_request(
-        &mut stream,
-        peer,
-        &mut parser,
-        ctx,
-        media.any_active(),
-        &activity,
-        last_request,
-        waiting,
-    )? {
+    while let Some(req) = next {
         if req.path != "/feedback" {
             last_request = Instant::now();
         }
 
-        let cseq = req.headers.get("cseq").map(|s| s.as_str());
-        println!("[AirPlay] {} {} ({} bytes)", req.method, req.path, req.body.len());
-
         match (req.method.as_str(), req.path.as_str()) {
-            ("GET", "/info") => {
-                let info_plist = build_info_plist(cfg);
-                let body = bplist::encode(&info_plist);
-                write_response(
-                    &mut write_stream,
-                    &req.protocol,
-                    200,
-                    "OK",
-                    cseq,
-                    Some("application/x-apple-binary-plist"),
-                    &[],
-                    &body,
-                )?;
-            }
-            ("POST", "/pair-setup") => {
-                write_response(
-                    &mut write_stream,
-                    &req.protocol,
-                    200,
-                    "OK",
-                    cseq,
-                    Some("application/octet-stream"),
-                    &[],
-                    &cfg.keypair.public,
-                )?;
-            }
-            ("POST", "/pair-verify") => {
-                match handle_pair_verify(&req.body, &cfg.keypair, &mut session) {
-                    Ok((resp_body, verified)) => {
-                        if verified {
-                            println!("[AirPlay] Pair-Verify (X25519 + Ed25519) completado con éxito.");
-                            on_event(AirPlayEvent::PairVerified);
-                        }
-                        write_response(
-                            &mut write_stream,
-                            &req.protocol,
-                            200,
-                            "OK",
-                            cseq,
-                            if resp_body.is_empty() {
-                                None
-                            } else {
-                                Some("application/octet-stream")
-                            },
-                            &[],
-                            &resp_body,
-                        )?;
-                    }
-                    Err(e) => {
-                        eprintln!("[AirPlay] Error en /pair-verify: {}", e);
-                        write_response(
-                            &mut write_stream,
-                            &req.protocol,
-                            401,
-                            "Unauthorized",
-                            cseq,
-                            None,
-                            &[],
-                            &[],
-                        )?;
-                    }
-                }
-            }
             ("POST", "/fp-setup") => match fairplay.setup_stage(&req.body) {
-                Ok(resp_body) => {
-                    write_response(
-                        &mut write_stream,
-                        &req.protocol,
-                        200,
-                        "OK",
-                        cseq,
-                        Some("application/octet-stream"),
-                        &[],
-                        &resp_body,
-                    )?;
-                }
+                Ok(body) => reply(&mut stream, &req, 200, "OK", BINARY, &body)?,
                 Err(msg) => {
                     eprintln!("[AirPlay] {}", msg);
                     on_event(AirPlayEvent::FairPlayRequired(msg));
-                    write_response(
-                        &mut write_stream,
-                        &req.protocol,
-                        501,
-                        "Not Implemented",
-                        cseq,
-                        None,
-                        &[],
-                        &[],
-                    )?;
+                    reply(&mut stream, &req, 501, "Not Implemented", None, &[])?;
                 }
             },
             ("SETUP", _) => {
-                let resp_plist =
-                    handle_setup(&req.body, peer, ctx, fairplay, &mut session, media, &activity);
-                let body = bplist::encode(&resp_plist);
-                write_response(
-                    &mut write_stream,
-                    &req.protocol,
-                    200,
-                    "OK",
-                    cseq,
-                    Some("application/x-apple-binary-plist"),
-                    &[],
-                    &body,
-                )?;
-            }
-            ("OPTIONS", _) => {
-                write_response(
-                    &mut write_stream,
-                    &req.protocol,
-                    200,
-                    "OK",
-                    cseq,
-                    None,
-                    &[(
-                        "Public",
-                        "ANNOUNCE, SETUP, RECORD, PAUSE, FLUSH, TEARDOWN, OPTIONS, GET_PARAMETER, SET_PARAMETER, POST, GET",
-                    )],
-                    &[],
-                )?;
-            }
-            ("GET_PARAMETER", _) => {
-                let req_text = String::from_utf8_lossy(&req.body);
-                if req_text.contains("volume") {
-                    let body = b"volume: 0.000000\r\n";
-                    write_response(
-                        &mut write_stream,
-                        &req.protocol,
-                        200,
-                        "OK",
-                        cseq,
-                        Some("text/parameters"),
-                        &[],
-                        body,
-                    )?;
-                } else {
-                    write_response(&mut write_stream, &req.protocol, 200, "OK", cseq, None, &[], &[])?;
-                }
+                let plist = handle_setup(&req.body, peer, ctx, fairplay, &mut session, media, &activity);
+                reply(&mut stream, &req, 200, "OK", PLIST, &bplist::encode(&plist))?;
             }
             ("SET_PARAMETER", _) => {
                 let req_text = String::from_utf8_lossy(&req.body);
@@ -604,13 +625,13 @@ fn handle_control_connection(
                         }
                     }
                 }
-                write_response(&mut write_stream, &req.protocol, 200, "OK", cseq, None, &[], &[])?;
+                reply(&mut stream, &req, 200, "OK", None, &[])?;
             }
             // FLUSH es del audio (pausa, salto de pista). El video tiene su propia conexión y no se
             // toca: vaciarlo aquí lo congelaba hasta el siguiente cuadro clave.
             ("FLUSH", _) => {
                 media.audio_flush.fetch_add(1, Ordering::Relaxed);
-                write_response(&mut write_stream, &req.protocol, 200, "OK", cseq, None, &[], &[])?;
+                reply(&mut stream, &req, 200, "OK", None, &[])?;
             }
             ("TEARDOWN", _) => {
                 let streams = teardown_streams(&req.body);
@@ -624,16 +645,31 @@ fn handle_control_connection(
                 if streams.is_empty() {
                     media.stop_all();
                 }
-                write_response(&mut write_stream, &req.protocol, 200, "OK", cseq, None, &[], &[])?;
+                reply(&mut stream, &req, 200, "OK", None, &[])?;
                 // Solo un TEARDOWN sin lista de streams termina la sesión completa
                 if streams.is_empty() {
                     break;
                 }
             }
-            // RECORD, POST /feedback, etc.
             _ => {
-                write_response(&mut write_stream, &req.protocol, 200, "OK", cseq, None, &[], &[])?;
+                if answer_common(&mut stream, &req, cfg, &mut session)? {
+                    on_event(AirPlayEvent::PairVerified);
+                }
             }
+        }
+
+        next = wait_request(
+            &mut stream,
+            peer,
+            &mut parser,
+            ctx,
+            media.any_active(),
+            &activity,
+            last_request,
+            waiting,
+        )?;
+        if let Some(req) = &next {
+            println!("[AirPlay] {} {} ({} bytes)", req.method, req.path, req.body.len());
         }
     }
 
@@ -805,13 +841,13 @@ fn handle_pair_verify(
 fn handle_setup(
     body: &[u8],
     peer: SocketAddr,
-    ctx: &ServerCtx,
+    ctx: &SessionCtx,
     fairplay: &mut dyn FairPlayProvider,
     session: &mut SessionState,
     media: &mut MediaStreams,
     activity: &Arc<Activity>,
 ) -> Plist {
-    let ServerCtx { cfg, running, on_event, .. } = *ctx;
+    let SessionCtx { cfg, running, on_event, .. } = *ctx;
     let Ok(plist) = bplist::decode(body) else {
         return Plist::dict(&[("eventPort", Plist::Int(0)), ("timingPort", Plist::Int(0))]);
     };
@@ -1177,16 +1213,28 @@ mod tests {
     struct TestServer {
         port: u16,
         running: Arc<AtomicBool>,
+        ready: Arc<AtomicBool>,
         events: mpsc::Receiver<AirPlayEvent>,
         thread: Option<JoinHandle<()>>,
     }
 
     impl TestServer {
         fn start() -> Self {
-            let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-            let cfg = AirPlayConfig {
+            Self::start_with(|desk, (cfg, running, on_event)| {
+                // Como en la app: el puerto atiende antes de que esté listo lo demás
+                std::thread::sleep(Duration::from_millis(100));
+                desk.run_sessions(&cfg, Box::new(StubFairPlay), &running, &on_event).unwrap();
+            })
+        }
+
+        fn start_with(
+            sessions: impl FnOnce(FrontDesk, (Arc<AirPlayConfig>, Arc<AtomicBool>, EventSink)) + Send + 'static,
+        ) -> Self {
+            let listener = listen(0).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let ready = Arc::new(AtomicBool::new(true));
+            let cfg = Arc::new(AirPlayConfig {
                 service_name: Arc::new(Mutex::new("Prueba".into())),
-                control_port: port,
                 video_port: 0,
                 mac_colon: "02:00:00:00:00:01".into(),
                 pi_uuid: "prueba".into(),
@@ -1194,18 +1242,19 @@ mod tests {
                 audio_delay_ms: Arc::new(AtomicU32::new(85)),
                 local_volume_pct: Arc::new(AtomicU32::new(100)),
                 muted: Arc::new(AtomicBool::new(false)),
-            };
+                ready: ready.clone(),
+                reached: Arc::default(),
+            });
             let running = Arc::new(AtomicBool::new(true));
             let (tx, events) = mpsc::channel();
             let tx = Mutex::new(tx);
             let on_event: EventSink = Arc::new(move |e| {
                 let _ = tx.lock().unwrap().send(e);
             });
-            let flag = running.clone();
-            let thread = std::thread::spawn(move || {
-                run_airplay_server(Arc::new(cfg), Box::new(StubFairPlay), flag, on_event).unwrap();
-            });
-            Self { port, running, events, thread: Some(thread) }
+            let desk = FrontDesk::open(listener, cfg.clone(), running.clone());
+            let parts = (cfg, running.clone(), on_event);
+            let thread = std::thread::spawn(move || sessions(desk, parts));
+            Self { port, running, ready, events, thread: Some(thread) }
         }
 
         fn next_event(&self) -> AirPlayEvent {
@@ -1251,16 +1300,23 @@ mod tests {
             Self { sock, replies: RequestParser::default(), stream_key: [0; 16] }
         }
 
-        /// Envía una petición y devuelve el cuerpo de la respuesta, o `None` si cerraron la conexión.
+        /// Envía una petición que debe salir bien y devuelve el cuerpo de la respuesta, o `None` si
+        /// cerraron la conexión.
         fn request(&mut self, method: &str, path: &str, body: &[u8]) -> Option<Vec<u8>> {
+            let reply = self.send(method, path, body)?;
+            assert_eq!(reply.path, "200", "{} {}", method, path);
+            Some(reply.body)
+        }
+
+        /// Envía una petición y devuelve la respuesta. En "RTSP/1.0 200 OK" el código ocupa el lugar
+        /// de la ruta.
+        fn send(&mut self, method: &str, path: &str, body: &[u8]) -> Option<ControlRequest> {
             let head = format!("{} {} RTSP/1.0\r\nCSeq: 1\r\nContent-Length: {}\r\n\r\n", method, path, body.len());
             self.sock.write_all(&[head.as_bytes(), body].concat()).ok()?;
             let mut buf = [0u8; 4096];
             loop {
                 if let Some(reply) = self.replies.next().unwrap() {
-                    // "RTSP/1.0 200 OK": el código ocupa el lugar de la ruta
-                    assert_eq!(reply.path, "200", "{} {}", method, path);
-                    return Some(reply.body);
+                    return Some(reply);
                 }
                 match self.sock.read(&mut buf) {
                     Ok(n) if n > 0 => self.replies.feed(&buf[..n]),
@@ -1349,10 +1405,9 @@ mod tests {
     #[ignore = "abre puertos de red: corre en el CI con --include-ignored"]
     fn a_session_survives_everything_an_iphone_does() {
         let server = TestServer::start();
-        std::thread::sleep(Duration::from_millis(200));
         let mut phone = FakePhone::connect(&server);
-        assert!(matches!(server.next_event(), AirPlayEvent::ClientConnected(_)));
         phone.pair();
+        assert!(matches!(server.next_event(), AirPlayEvent::ClientConnected(_)));
         assert!(matches!(server.next_event(), AirPlayEvent::PairVerified));
 
         let mut video = phone.open_video(-5);
@@ -1402,22 +1457,87 @@ mod tests {
     #[ignore = "abre puertos de red: corre en el CI con --include-ignored"]
     fn a_phone_that_lost_wifi_can_reconnect() {
         let server = TestServer::start();
-        std::thread::sleep(Duration::from_millis(200));
         let mut lost = FakePhone::connect(&server);
         lost.pair();
         let _video = lost.open_video(1);
 
         // Mientras da señales de vida, otra conexión no le quita el turno
         let mut back = FakePhone::connect(&server);
+        let waiting = std::thread::spawn(move || {
+            back.pair();
+            (back, Instant::now())
+        });
         let alive_until = Instant::now() + Duration::from_secs(5);
         while Instant::now() < alive_until {
             assert!(lost.request("POST", "/feedback", b"").is_some(), "se cortó una sesión sana");
             std::thread::sleep(Duration::from_secs(1));
         }
+        assert!(!waiting.is_finished(), "dos sesiones a la vez");
         // Desde aquí calla sin cerrar, como al perder el Wi-Fi
         let start = Instant::now();
-        assert!(back.request("GET", "/info", b"").is_some(), "la reconexión no fue atendida");
-        assert!(start.elapsed() < Duration::from_secs(6), "tardó {:?}", start.elapsed());
+        let (mut back, taken) = waiting.join().expect("la reconexión no fue atendida");
+        assert!(taken < start + Duration::from_secs(6), "tardó {:?}", taken - start);
+        back.open_video(2);
+    }
+
+    #[test]
+    #[ignore = "abre puertos de red: corre en el CI con --include-ignored"]
+    fn other_devices_never_delay_the_phone() {
+        let server = TestServer::start();
+        // iPads y Macs que consultan y dejan la conexión abierta, y uno que se verifica y calla
+        let mut others: Vec<FakePhone> = (0..8).map(|_| FakePhone::connect(&server)).collect();
+        for o in &mut others {
+            assert!(o.request("GET", "/info", b"").is_some());
+        }
+        others[0].request("POST", "/pair-setup", &[0; 32]).unwrap();
+
+        let start = Instant::now();
+        let mut phone = FakePhone::connect(&server);
+        phone.pair();
+        let mut video = phone.open_video(3);
+        video.send_format();
+        assert!(start.elapsed() < Duration::from_millis(700), "tardó {:?}", start.elapsed());
+        assert!(matches!(server.next_event(), AirPlayEvent::ClientConnected(_)));
+
+        // Con el video en marcha también se les contesta, y no lo interrumpen
+        for o in &mut others {
+            assert!(o.request("GET", "/info", b"").is_some());
+        }
+        assert!(phone.request("POST", "/feedback", b"").is_some());
+        while !matches!(server.next_event(), AirPlayEvent::MirroringStarted { .. }) {}
+        video.send_nal(&[0x65; 20]);
+        assert!(matches!(server.next_event(), AirPlayEvent::Flush));
+        assert!(matches!(server.next_event(), AirPlayEvent::Flush));
+        assert!(server.next_frame().1);
+    }
+
+    #[test]
+    #[ignore = "abre puertos de red: corre en el CI con --include-ignored"]
+    fn nobody_is_left_waiting_when_sessions_are_impossible() {
+        let server = TestServer::start_with(|desk, _| {
+            // Como cuando el decodificador de video no arranca con un iPhone ya en la fila
+            std::thread::sleep(Duration::from_millis(400));
+            desk.close();
+        });
+        let mut phone = FakePhone::connect(&server);
+        let start = Instant::now();
+        assert!(phone.send("POST", "/fp-setup", &[0; 16]).is_none(), "debía cerrarse la conexión");
+        assert!(start.elapsed() < Duration::from_secs(2), "tardó {:?}", start.elapsed());
+    }
+
+    #[test]
+    #[ignore = "abre puertos de red: corre en el CI con --include-ignored"]
+    fn without_fairplay_the_phone_gets_an_answer_at_once() {
+        let server = TestServer::start();
+        server.ready.store(false, Ordering::Relaxed);
+        let mut phone = FakePhone::connect(&server);
+        assert!(phone.request("GET", "/info", b"").is_some());
+        let start = Instant::now();
+        assert_eq!(phone.send("POST", "/fp-setup", &[0; 16]).unwrap().path, "501");
+        assert!(start.elapsed() < Duration::from_secs(1));
+        // Al llegar fairplay.dll, la misma conexión ya puede empezar
+        server.ready.store(true, Ordering::Relaxed);
+        assert!(phone.request("POST", "/fp-setup", &[0; 16]).is_some());
     }
 
     #[test]

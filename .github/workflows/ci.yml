@@ -7,7 +7,11 @@ permissions:
   contents: read
 
 jobs:
+  ffmpeg:
+    uses: ./.github/workflows/ffmpeg.yml
+
   windows:
+    needs: ffmpeg
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -16,8 +20,17 @@ jobs:
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Run all tests (también los que abren una ventana y puertos locales)
-        run: cargo test -- --include-ignored --show-output
+      - name: Traer ffmpeg mínimo
+        uses: actions/download-artifact@v4
+        with:
+          name: ffmpeg
+          path: dist_ffmpeg
+
+      - name: Run all tests (también los que abren una ventana, puertos locales o tocan el Firewall)
+        shell: pwsh
+        run: |
+          $env:PATH = "$PWD\dist_ffmpeg;$env:PATH"
+          cargo test -- --include-ignored --show-output
 
       - name: Build release executable
         run: cargo build --release
@@ -64,11 +77,24 @@ jobs:
           "Cargo.toml: $cargo | instalador: $setup"
           if ($setup -ne $cargo) { throw 'El instalador y Cargo.toml no tienen la misma versión' }
 
-      - name: Publicar ejecutable e instalador para probar antes de fusionar
+      - name: Probar el instalador (aunque Windows ya tuviera bloqueada la app)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force stub | Out-Null
+          rustc --crate-type cdylib -o stub\fairplay.dll installer\ci\fairplay_stub.rs
+          if ($LASTEXITCODE -ne 0) { throw 'No se compiló la fairplay.dll de prueba' }
+          ./installer/ci/test-setup.ps1 -StubDir "$PWD\stub"
+
+      - name: Reunir lo que se puede probar antes de fusionar
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force prueba\portable | Out-Null
+          Copy-Item dist_setup\Umbral-iPhone-Setup.exe prueba\
+          Copy-Item target\release\umbral-iphone.exe, dist_ffmpeg\* prueba\portable\
+
+      - name: Publicar instalador y versión portable para probar
         uses: actions/upload-artifact@v4
         with:
           name: umbral-iphone-prueba
-          path: |
-            target/release/umbral-iphone.exe
-            dist_setup/Umbral-iPhone-Setup.exe
+          path: prueba
           retention-days: 14

@@ -1,6 +1,7 @@
 /target/
 /dist/
 /dist_setup/
+/dist_ffmpeg/
 *.exe
 *.dll
 *.pdb

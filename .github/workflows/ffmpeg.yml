@@ -1,0 +1,35 @@
+name: ffmpeg mínimo
+
+# Lo usan ci.yml y release.yml. Solo compila cuando cambia installer/ffmpeg/build.sh.
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Usar el ya compilado, si no cambió nada
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: dist_ffmpeg
+          key: ffmpeg-${{ hashFiles('installer/ffmpeg/build.sh') }}
+
+      - name: Compilar
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q gcc-mingw-w64-x86-64 nasm
+          installer/ffmpeg/build.sh dist_ffmpeg
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ffmpeg
+          path: dist_ffmpeg
+          retention-days: 1
