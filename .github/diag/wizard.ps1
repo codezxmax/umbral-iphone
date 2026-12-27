@@ -9,7 +9,7 @@ public class W { public delegate bool E(IntPtr h, IntPtr l); [DllImport("user32.
  public static IntPtr Top(string cls){ IntPtr f=IntPtr.Zero; EnumWindows((h,l)=>{ if(C(h)==cls && IsWindowVisible(h)){f=h;return false;} return true; },IntPtr.Zero); return f; }
  public static List<IntPtr> Kids(IntPtr p){ var k=new List<IntPtr>(); EnumChildWindows(p,(h,l)=>{ if(IsWindowVisible(h)) k.Add(h); return true; },IntPtr.Zero); return k; } }
 "@
-function Click($form, $pattern) { foreach ($k in [W]::Kids($form)) { if ([W]::T($k) -match $pattern) { [W]::PostMessage($k, 0xF5, 0, 0) | Out-Null; return $true } }; $false }
+function Click($form, $pattern) { foreach ($k in [W]::Kids($form)) { if ([W]::T($k).Replace('&','') -match $pattern) { [W]::PostMessage($k, 0xF5, 0, 0) | Out-Null; return $true } }; $false }
 function Shot($form, $name) {
   $r = New-Object W+R; [W]::GetWindowRect($form, [ref]$r) | Out-Null; $b = New-Object Drawing.Bitmap ($r.r-$r.l), ($r.b-$r.t); $g = [Drawing.Graphics]::FromImage($b); $dc = $g.GetHdc(); [W]::PrintWindow($form, $dc, 2) | Out-Null; $g.ReleaseHdc($dc)
   $m = New-Object IO.MemoryStream; $b.Save($m, [Drawing.Imaging.ImageFormat]::Png); $t = [Convert]::ToBase64String($m.ToArray()); "PNG $name $($t.Length)"; for ($i=0; $i -lt $t.Length; $i+=4000) { "B64 $name " + $t.Substring($i, [Math]::Min(4000, $t.Length-$i)) }
@@ -19,10 +19,10 @@ function Walk($label, $lang, $withDll) {
   $p = Start-Process "$d\Umbral-iPhone-Setup.exe" -ArgumentList "/LANG=$lang" -PassThru; Start-Sleep 4; $f = [W]::Top('TWizardForm')
   foreach ($n in 1..8) {
     $texts = ([W]::Kids($f) | ForEach-Object { [W]::T($_) } | Where-Object { $_ }) -join ' | '
-    if ($texts -match 'fairplay\.dll:|Umbral iPhone la necesita|needs it to connect') { "PAGINA $label $n -> $($texts.Substring(0, [Math]::Min(300, $texts.Length)))"; Shot $f $label; break }
-    Click $f '(?i)^&?acepto|I &accept|ich stimme|akzept' | Out-Null; Start-Sleep -Milliseconds 300; Click $f '(?i)^&?(siguiente|next|weiter|次へ)' | Out-Null; Start-Sleep -Milliseconds 700
+    if ($texts -match 'fairplay\.dll:') { "PAGINA $label $n -> $($texts.Substring(0, [Math]::Min(300, $texts.Length)))"; Shot $f $label; break }
+    Click $f '(?i)^acepto|I accept|akzept|^同意' | Out-Null; Start-Sleep -Milliseconds 300; Click $f '(?i)^(siguiente|next|weiter|次へ)' | Out-Null; Start-Sleep -Milliseconds 700
   }
   Get-Process | Where-Object ProcessName -like 'Umbral-iPhone-Setup*' | Stop-Process -Force; Start-Sleep 1
 }
-Walk 'es' 'spanish' $true; Walk 'de' 'german' $false; Walk 'ja' 'japanese' $true
+Walk 'es' 'spanish' $true; Walk 'ja' 'japanese' $true
 exit 0

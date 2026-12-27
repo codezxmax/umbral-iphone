@@ -3,19 +3,10 @@ on:
   push:
     branches: ['codezxmax/keen-gates-vj2k33']
 permissions:
-  contents: write
+  contents: read
 jobs:
   ffmpeg:
     uses: ./.github/workflows/ffmpeg.yml
-  ventana:
-    runs-on: windows-latest
-    timeout-minutes: 12
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - name: El test del marco falla sin el arreglo
-        shell: pwsh
-        run: ./.github/diag/mutant.ps1
   asistente:
     needs: ffmpeg
     runs-on: windows-latest
@@ -35,16 +26,7 @@ jobs:
       - name: Ver el asistente
         shell: pwsh
         run: ./.github/diag/wizard.ps1
-      - name: Arranque y anuncio en la red
+      - name: Lo que dice la app contra lo que le pasa al iPhone
         if: always()
         shell: pwsh
-        run: ./.github/diag/start.ps1
-      - name: Ensayo de publicación en GitHub (borrador que se borra)
-        if: always()
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          Copy-Item LICENSE prueba.txt
-          ./installer/publish-release.ps1 -Repo $env:GITHUB_REPOSITORY -Sha $env:GITHUB_SHA -NotesFile installer/release-notes.md -Files dist_setup/Umbral-iPhone-Setup.exe, prueba.txt -DryRun
-          gh api "repos/$env:GITHUB_REPOSITORY/releases?per_page=5" --jq '.[]|[.tag_name,.draft,.name,(.assets|length)]|@tsv'
+        run: ./.github/diag/matrix.ps1
