@@ -496,6 +496,16 @@ unsafe fn sample_convert_to_contiguous_buffer(
     f(sample, out_buf)
 }
 
+/// Índices en la vtable de `IMFSample`.
+const SAMPLE_SET_TIME: usize = 36;
+const SAMPLE_SET_DURATION: usize = 38;
+
+unsafe fn sample_set_i64(sample: *mut c_void, method: usize, value: i64) -> HResult {
+    let f: extern "system" fn(*mut c_void, i64) -> HResult =
+        std::mem::transmute(vtable_entry(sample, method));
+    f(sample, value)
+}
+
 unsafe fn sample_add_buffer(sample: *mut c_void, buf: *mut c_void) -> HResult {
     let f: extern "system" fn(*mut c_void, *mut c_void) -> HResult =
         std::mem::transmute(vtable_entry(sample, 42));
@@ -526,6 +536,9 @@ unsafe fn buffer_set_current_length(buf: *mut c_void, len: u32) -> HResult {
 
 struct MfAudioDecoder {
     mft: *mut c_void,
+    /// Muestras por paquete, para fechar cada uno.
+    frame_samples: u32,
+    packets: i64,
     com_inited: bool,
     mf_started: bool,
 }
@@ -546,6 +559,7 @@ impl MfAudioDecoder {
             &MF_AUDIO_FORMAT_AAC,
             Some(&user_data),
             true,
+            if is_eld { 480 } else { 1024 },
         )
     }
 
@@ -568,6 +582,7 @@ impl MfAudioDecoder {
             &MF_AUDIO_FORMAT_ALAC,
             Some(&cookie),
             false,
+            spf,
         )
     }
 
@@ -576,6 +591,7 @@ impl MfAudioDecoder {
         subtype: &Guid,
         user_data: Option<&[u8]>,
         is_aac: bool,
+        frame_samples: u32,
     ) -> Result<Self, String> {
         unsafe {
             let hr_co = CoInitializeEx(null_mut(), COINIT_MULTITHREADED);
@@ -639,6 +655,8 @@ impl MfAudioDecoder {
 
             let mut dec = Self {
                 mft,
+                frame_samples,
+                packets: 0,
                 com_inited,
                 mf_started: true,
             };
@@ -706,6 +724,14 @@ impl MfAudioDecoder {
             }
             com_release(buf);
 
+            // El decodificador ALAC rechaza las muestras sin fecha (MF_E_NO_SAMPLE_TIMESTAMP).
+            // Se calcula desde el conteo, en unidades de 100 ns, para no acumular redondeos.
+            let at = |n: i64| n * self.frame_samples as i64 * 10_000_000 / 44_100;
+            let start = at(self.packets);
+            let _ = sample_set_i64(sample, SAMPLE_SET_TIME, start);
+            let _ = sample_set_i64(sample, SAMPLE_SET_DURATION, at(self.packets + 1) - start);
+            self.packets += 1;
+
             let mut hr = mft_process_input(self.mft, 0, sample, 0);
             if hr == MF_E_NOTACCEPTING {
                 self.drain(&mut out_pcm);
@@ -756,6 +782,10 @@ impl MfAudioDecoder {
             let hr = mft_process_output(self.mft, 0, 1, &mut out_data, &mut status);
             if !out_data.p_events.is_null() {
                 com_release(out_data.p_events);
+            }
+            if out_data.p_sample != out_sample {
+                // El decodificador entregó su propia muestra: la nuestra quedó sin usar
+                com_release(out_sample);
             }
 
             if hr == MF_E_TRANSFORM_STREAM_CHANGE {
@@ -1449,101 +1479,9 @@ mod tests {
             got.extend(dec.decode(&alac_verbatim_frame(&pcm)));
             want.extend(pcm.iter().flat_map(|s| s.to_le_bytes()));
         }
-        assert!(got.len() >= want.len() / 2, "solo {} de {} bytes", got.len(), want.len());
-        assert!(got == want[..got.len()], "el PCM decodificado no coincide");
+        assert_eq!(got.len(), want.len(), "debe salir todo el audio, sin retener paquetes");
+        assert!(got == want, "el PCM decodificado no coincide");
     }
-
-    // DIAG-INICIO (temporal)
-    #[test]
-    fn zz_diag_alac() {
-        if std::env::var("DIAG_ALAC").is_err() {
-            return;
-        }
-        let pcm: Vec<i16> = (0..704).map(|i| (i * 37 % 30000 - 15000) as i16).collect();
-        let hex = "200010000002c000000d0a016dfe720105ff72002c0d0c0169fe6c0123ff480053fff00ff80e07fe0382fe09fbffee6000803810282018200070a0028a0010d282430960950320310210639c419d0f5486188a384ca15b86d6f9da7504aeec1d96295b4e912250d8e76d297a4e8d4274b3134a788c31a0943a292a49a8d48a250a4d86b2512c523d3a5f58096dad94aaf124068f129804f57acb4c6d4bc9eab37bbd551ba75cf8cf9ef5c94cd3c92be114b146f62d4b63549213a2b321a18695e57a699edaedaedca5a23a25a23b23a204691f89f6ac04b2dfb3aa654a3a0f12bc99494c81189d1125795e46c59f5d79e7cf3e33ae6be6a5e96154961e16729bb1916f967962746342a4e8c0ff806bffe01b2fdcfed7f6bcc00c28342020500207040070c3904a83a411660e310d208ee3a8a8019092abc12c1d4e11673137432230072b55aabba8e34e67ccf4a2fad29a5b275ae6c6c01b1c4b9d38523454508a2fabbccce30c16af35420b749ca9b3dd570aeeb55d9b3b3c3b4a72acaf4acaf6d295358a213800a5a5b4729694e2da4b25274964a4e92ca594b27b9845256b21a2cd66b008e3902f3b5138e3072bbcf59c6ed67a799acecc52aa839e6c0d8ad952f4bcab4cad79442b3c3a03119b191a18bdd566604ebbe0";
-        let comp: Vec<u8> = (0..hex.len() / 2).map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap()).collect();
-        let mut cookie = Vec::new();
-        cookie.extend_from_slice(&352u32.to_be_bytes());
-        cookie.extend_from_slice(&[0, 16, 40, 10, 14, 2, 0, 255]);
-        cookie.extend_from_slice(&[0; 8]);
-        cookie.extend_from_slice(&44100u32.to_be_bytes());
-        let mut atom = vec![0, 0, 0, 36, b'a', b'l', b'a', b'c', 0, 0, 0, 0];
-        atom.extend_from_slice(&cookie);
-        for (cn, ck) in [("24", &cookie), ("36", &atom)] {
-            for (fname, frame) in [("verb", alac_verbatim_frame(&pcm)), ("comp", comp.clone())] {
-                for ts in [false, true] {
-                    for extra in [false, true] {
-                        unsafe {
-                            CoInitializeEx(null_mut(), 0);
-                            MFStartup(MF_VERSION, 1);
-                            let mut mft = null_mut();
-                            let h0 = CoCreateInstance(&CLSID_CMS_ALAC_DEC_MFT, null_mut(), 1, &IID_IMF_TRANSFORM, &mut mft);
-                            let mut t = null_mut();
-                            MFCreateMediaType(&mut t);
-                            attrs_set_guid(t, &MF_MT_MAJOR_TYPE, &MF_MEDIA_TYPE_AUDIO);
-                            attrs_set_guid(t, &MF_MT_SUBTYPE, &MF_AUDIO_FORMAT_ALAC);
-                            attrs_set_uint32(t, &MF_MT_AUDIO_NUM_CHANNELS, 2);
-                            attrs_set_uint32(t, &MF_MT_AUDIO_SAMPLES_PER_SECOND, 44100);
-                            attrs_set_uint32(t, &MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
-                            if extra {
-                                let ba = Guid { data1: 0x322DE230, data2: 0x9EEB, data3: 0x43BD, data4: [0xAB, 0x7A, 0xFF, 0x41, 0x22, 0x51, 0x54, 0x1D] };
-                                attrs_set_uint32(t, &ba, 4);
-                            }
-                            attrs_set_blob(t, &MF_MT_USER_DATA, ck.as_ptr(), ck.len() as u32);
-                            let h1 = mft_set_input_type(mft, 0, t, 0);
-                            let mut outs = String::new();
-                            let mut h2 = -1;
-                            for k in 0..6 {
-                                let mut o = null_mut();
-                                if mft_get_output_available_type(mft, 0, k, &mut o) < 0 { break; }
-                                let mut g = Guid { data1: 0, data2: 0, data3: 0, data4: [0; 8] };
-                                let mut b = 0;
-                                attrs_get_guid(o, &MF_MT_SUBTYPE, &mut g);
-                                attrs_get_uint32(o, &MF_MT_AUDIO_BITS_PER_SAMPLE, &mut b);
-                                if h2 < 0 { h2 = mft_set_output_type(mft, 0, o, 0); }
-                                outs += &format!("{:X}/{}b ", g.data1, b);
-                            }
-                            mft_process_message(mft, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
-                            mft_process_message(mft, MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
-                            let mut log = String::new();
-                            for f in 0..3i64 {
-                                let (mut sm, mut bf) = (null_mut(), null_mut());
-                                MFCreateSample(&mut sm);
-                                MFCreateMemoryBuffer(frame.len() as u32, &mut bf);
-                                let (mut p, mut a, mut c) = (null_mut(), 0, 0);
-                                buffer_lock(bf, &mut p, &mut a, &mut c);
-                                std::ptr::copy_nonoverlapping(frame.as_ptr(), p, frame.len());
-                                buffer_unlock(bf);
-                                buffer_set_current_length(bf, frame.len() as u32);
-                                sample_add_buffer(sm, bf);
-                                if ts {
-                                    let st: extern "system" fn(*mut c_void, i64) -> HResult = std::mem::transmute(vtable_entry(sm, 36));
-                                    let sd: extern "system" fn(*mut c_void, i64) -> HResult = std::mem::transmute(vtable_entry(sm, 38));
-                                    st(sm, f * 79819);
-                                    sd(sm, 79819);
-                                }
-                                let hi = mft_process_input(mft, 0, sm, 0);
-                                let mut info = MftOutputStreamInfo { dw_flags: 0, cb_size: 0, cb_alignment: 0 };
-                                mft_get_output_stream_info(mft, 0, &mut info);
-                                let (mut os, mut ob) = (null_mut(), null_mut());
-                                MFCreateSample(&mut os);
-                                MFCreateMemoryBuffer(info.cb_size.max(65536), &mut ob);
-                                sample_add_buffer(os, ob);
-                                let mut od = MftOutputDataBuffer { dw_stream_id: 0, p_sample: os, dw_status: 0, p_events: null_mut() };
-                                let mut st = 0;
-                                let ho = mft_process_output(mft, 0, 1, &mut od, &mut st);
-                                let (mut p, mut a, mut c) = (null_mut(), 0, 0);
-                                buffer_lock(ob, &mut p, &mut a, &mut c);
-                                log += &format!("[in {:08X} out {:08X} {}B cb{} fl{:X}] ", hi, ho, c, info.cb_size, info.dw_flags);
-                            }
-                            println!("DIAG ck{} {} ts={} extra={} co={:08X} setin={:08X} outs={} setout={:08X} {}", cn, fname, ts, extra, h0, h1, outs, h2, log);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    // DIAG-FIN
 
     #[test]
     fn flv_aac_eld_framing_is_valid() {
