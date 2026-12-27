@@ -52,3 +52,10 @@ jobs:
 
           Invoke-RestMethod 'http://127.0.0.1:7200/api/cmd?close=1' | Out-Null
           if (!$app.WaitForExit(10000)) { $app.Kill(); throw 'La app no cerró en 10 s' }
+
+      - name: Publicar ejecutable para probar antes de fusionar
+        uses: actions/upload-artifact@v4
+        with:
+          name: umbral-iphone-prueba
+          path: target/release/umbral-iphone.exe
+          retention-days: 14
