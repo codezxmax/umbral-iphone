@@ -60,10 +60,9 @@ Set-NetFirewallProfile -All -Enabled True -DefaultInboundAction Block
 $hostIp = (Get-NetIPAddress -AddressFamily IPv4 | Where-Object InterfaceAlias -like '*nat*' | Select-Object -First 1).IPAddress
 if (!$hostIp) { throw 'No hay red de contenedores' }
 
-# Lo que deja Windows cuando la app abrió sus puertos sin permiso
-foreach ($protocol in 'TCP', 'UDP') {
-  New-NetFirewallRule -DisplayName 'umbral-iphone.exe' -Direction Inbound -Action Block -Profile Public -Protocol $protocol -Program $exe | Out-Null
-}
+# Lo que deja Windows cuando la app abrió sus puertos sin permiso. A veces guarda la ruta en minúsculas.
+New-NetFirewallRule -DisplayName 'umbral-iphone.exe' -Direction Inbound -Action Block -Profile Public -Protocol TCP -Program $exe | Out-Null
+New-NetFirewallRule -DisplayName 'umbral-iphone.exe' -Direction Inbound -Action Block -Profile Public -Protocol UDP -Program $exe.ToLower() | Out-Null
 
 Install @("/FAIRPLAY=`"$StubDir\fairplay.dll`"")
 Assert (Test-Path "$dir\ffmpeg.exe") 'trae ffmpeg.exe para el sonido'
@@ -101,3 +100,4 @@ $p = Start-Process "$dir\unins000.exe" -ArgumentList '/VERYSILENT', '/SUPPRESSMS
 foreach ($i in 1..50) { if (Test-Path $exe) { Start-Sleep -Milliseconds 100 } }
 Assert (!(Test-Path $exe) -and !(Test-Path "$dir\fairplay.dll")) 'al desinstalar no deja archivos'
 Assert ((Get-Rules).Count -eq 0) 'ni reglas del Firewall'
+exit 0

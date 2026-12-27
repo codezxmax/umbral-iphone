@@ -10,7 +10,7 @@ Cualquier programa en **Python, JavaScript/Node.js, C#, Go, Java, C++, PowerShel
 
 | Método | Ruta | Descripción |
 | :--- | :--- | :--- |
-| `GET` | `/api/status` | Devuelve JSON con resolución, FPS, volumen, rotación, filtros, modo fantasma, IP, etc. |
+| `GET` | `/api/status` | Devuelve JSON con resolución, FPS, volumen, rotación, filtros, modo fantasma, IP, versión, etc. |
 | `GET` | `/api/frame.bmp` | Devuelve el fotograma actual del iPhone en resolución completa (`image/bmp`). |
 | `GET` / `POST` | `/api/cmd?<params>` | Ejecuta uno o varios comandos en vivo y devuelve el estado actualizado. |
 

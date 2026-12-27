@@ -3219,9 +3219,14 @@ unsafe fn paint_waiting_screen(hdc: isize, cw: i32, ch: i32, state: &SharedUiSta
             left: pad,
             top: card.bottom + z(18),
             right: cw - pad,
-            bottom: ch - z(14),
+            bottom: ch - z(28),
         };
         DrawTextW(hdc, guide.as_ptr(), -1, &mut r_guide, DT_CENTER | DT_WORDBREAK | DT_NOPREFIX);
+
+        SetTextColor(hdc, rgb(92, 102, 122));
+        let version = to_wide(concat!("v", env!("CARGO_PKG_VERSION")));
+        let mut r_version = Rect { left: pad, top: ch - z(24), right: cw - pad, bottom: ch - z(6) };
+        DrawTextW(hdc, version.as_ptr(), -1, &mut r_version, DT_CENTER | DT_SINGLELINE | DT_NOPREFIX);
     }
 
     SelectObject(hdc, old_font);
