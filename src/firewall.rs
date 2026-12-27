@@ -123,7 +123,8 @@ impl Com {
         const CLSCTX_INPROC_SERVER: u32 = 1;
         let mut out = null_mut();
         let hr = unsafe { CoCreateInstance(clsid, null_mut(), CLSCTX_INPROC_SERVER, iid, &mut out) };
-        (hr >= 0 && !out.is_null()).then_some(Self(out))
+        // `then`, no `then_some`: sin objeto no debe existir un `Self` que al soltarse lo libere
+        (hr >= 0 && !out.is_null()).then(|| Self(out))
     }
 
     /// # Safety
@@ -422,6 +423,15 @@ mod tests {
         assert!(!allows("v2.33|Action=Allow|Active=TRUE|Dir=In|AppPkgId=S-1-15-2-1|Name=Tienda|", PUBLIC));
         assert!(!allows("", PUBLIC) && !allows("|||=|", PUBLIC));
         assert!(expand(r"%SystemRoot%\x.exe").ends_with(r"\x.exe") && !expand(r"%SystemRoot%\x.exe").contains('%'));
+    }
+
+    #[test]
+    fn a_windows_without_these_services_does_not_crash() {
+        let unknown = Guid(0x1234_5678, 0x9ABC, 0xDEF0, [0; 8]);
+        let _com = ComRuntime(unsafe { CoInitializeEx(null_mut(), 0) } >= 0);
+        assert!(Com::create(&unknown, &IID_INET_FW_MGR).is_none());
+        // Y en este equipo, con lo que tenga, la consulta completa termina bien
+        let _ = Firewall::open().and_then(|fw| fw.blocks_us(7000, 5353));
     }
 
     /// Necesita un Windows real y permisos de administrador, como los del CI.
