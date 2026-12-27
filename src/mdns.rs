@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const MDNS_PORT: u16 = 5353;
+pub const MDNS_PORT: u16 = 5353;
 const MDNS_MULTICAST_IP: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 251);
 
 const TYPE_A: u16 = 1;
@@ -176,16 +176,20 @@ impl Responder {
 
     fn multicast(&self, iface: &Ipv4Iface, pkt: &[u8]) {
         let addr = u32::from_ne_bytes(iface.ip.octets());
-        unsafe {
+        let selected = unsafe {
             setsockopt(
                 self.sock.as_raw_socket() as usize,
                 IPPROTO_IP,
                 IP_MULTICAST_IF,
                 (&addr as *const u32) as *const u8,
                 std::mem::size_of::<u32>() as c_int,
-            );
+            )
+        };
+        // Si esa interfaz acaba de desaparecer, el paquete saldría por la anterior: el iPhone
+        // recibiría una IP a la que no puede llegar.
+        if selected == 0 {
+            let _ = self.sock.send_to(pkt, SocketAddrV4::new(MDNS_MULTICAST_IP, MDNS_PORT));
         }
-        let _ = self.sock.send_to(pkt, SocketAddrV4::new(MDNS_MULTICAST_IP, MDNS_PORT));
     }
 
     fn announce(&self, cfg: &MdnsConfig, ttl: u32) {
@@ -195,7 +199,10 @@ impl Responder {
     }
 
     /// Contesta por la interfaz desde la que preguntaron (o por todas, si no se puede saber).
-    fn answer(&self, cfg: &MdnsConfig, src: SocketAddr) {
+    ///
+    /// Si quien pregunta lo pidió (`direct_reply`, como hace el iPhone al abrir la lista), además se
+    /// le contesta solo a él: por Wi-Fi el multicast tarda más y se pierde con facilidad.
+    fn answer(&self, cfg: &MdnsConfig, src: SocketAddr, direct_reply: bool) {
         let from = match src.ip() {
             IpAddr::V4(ip) => ip,
             IpAddr::V6(_) => Ipv4Addr::UNSPECIFIED,
@@ -205,8 +212,7 @@ impl Responder {
             Some(i) => self.multicast(i, &build_announcement_packet(cfg, i.ip, 120)),
             None => self.announce(cfg, 120),
         }
-        // Unicast además del multicast si la consulta viene de un puerto distinto de 5353
-        if src.port() != MDNS_PORT {
+        if direct_reply || src.port() != MDNS_PORT {
             if let Some(i) = direct.or(self.ifaces.first()) {
                 let _ = self.sock.send_to(&build_announcement_packet(cfg, i.ip, 120), src);
             }
@@ -268,10 +274,26 @@ fn display_ip(ifaces: &[Ipv4Iface]) -> Option<Ipv4Addr> {
         .map(|i| i.ip)
 }
 
+/// Pausas entre los primeros anuncios; después, uno cada `STEADY_ANNOUNCE`. Los del principio van
+/// seguidos porque el Wi-Fi pierde multicast con facilidad.
+const FIRST_ANNOUNCES: [Duration; 6] = [
+    Duration::from_millis(250),
+    Duration::from_millis(250),
+    Duration::from_millis(500),
+    Duration::from_secs(1),
+    Duration::from_secs(3),
+    Duration::from_secs(5),
+];
+const STEADY_ANNOUNCE: Duration = Duration::from_secs(15);
+
 /// Ejecuta el responder mDNS en segundo plano hasta que `running` sea `false`.
+///
+/// Solo se anuncia mientras `ready` sea `true`: el iPhone no debe ver un equipo al que no puede
+/// conectar, porque se quedaría intentándolo sin fin.
 pub fn run_mdns_responder(
     mut cfg: MdnsConfig,
     running: Arc<AtomicBool>,
+    ready: Arc<AtomicBool>,
     on_event: &dyn Fn(MdnsEvent),
 ) -> io::Result<()> {
     let mut resp = Responder {
@@ -281,54 +303,67 @@ pub fn run_mdns_responder(
     resp.refresh();
     on_event(MdnsEvent::NetworkChanged(display_ip(&resp.ifaces)));
 
-    // Dos equipos no pueden anunciar el mismo nombre: el segundo agrega el suyo propio.
-    if resp.name_taken(&cfg, &cfg.service_name) {
-        let suffix = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "2".into());
-        cfg.service_name = format!("{} ({})", cfg.service_name, suffix);
-        println!("[mDNS] Nombre en uso por otro equipo; se usará \"{}\"", cfg.service_name);
-        on_event(MdnsEvent::NameChosen(cfg.service_name.clone()));
-    }
-
-    // Ráfaga de 3 anuncios (sin dejar de atender consultas) para que el iPhone lo detecte al instante
-    const BURST_GAP: Duration = Duration::from_millis(250);
-    let mut burst_left = 3u32;
+    let own_name = cfg.service_name.clone();
+    let mut visible = false;
+    let mut announces = 0usize;
     let mut next_announce = Instant::now();
     let mut next_refresh = Instant::now() + Duration::from_secs(3);
     let mut buf = [0u8; 4096];
 
     while running.load(Ordering::Relaxed) {
+        if ready.load(Ordering::Relaxed) != visible {
+            visible = !visible;
+            if visible {
+                // Dos equipos no pueden anunciar el mismo nombre: el segundo agrega el suyo propio
+                cfg.service_name = own_name.clone();
+                if resp.name_taken(&cfg, &own_name) {
+                    let suffix = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "2".into());
+                    cfg.service_name = format!("{} ({})", own_name, suffix);
+                    println!("[mDNS] Nombre en uso por otro equipo; se usará \"{}\"", cfg.service_name);
+                }
+                on_event(MdnsEvent::NameChosen(cfg.service_name.clone()));
+                announces = 0;
+                next_announce = Instant::now();
+            } else {
+                resp.announce(&cfg, 0);
+            }
+        }
+
         let now = Instant::now();
         if now >= next_refresh {
             next_refresh = now + Duration::from_secs(3);
             if resp.refresh() {
                 on_event(MdnsEvent::NetworkChanged(display_ip(&resp.ifaces)));
-                burst_left = 3;
+                announces = 0;
                 next_announce = now;
             }
         }
-        if now >= next_announce {
+        if visible && now >= next_announce {
             // Tras suspender el equipo Windows puede perder la suscripción sin cambiar de IP
             resp.join_all();
             resp.announce(&cfg, 120);
-            burst_left = burst_left.saturating_sub(1);
-            next_announce = now + if burst_left > 0 { BURST_GAP } else { Duration::from_secs(20) };
+            next_announce = now + FIRST_ANNOUNCES.get(announces).copied().unwrap_or(STEADY_ANNOUNCE);
+            announces += 1;
         }
 
-        let wait = next_announce
-            .min(next_refresh)
+        let next = if visible { next_announce.min(next_refresh) } else { next_refresh };
+        let wait = next
             .saturating_duration_since(Instant::now())
-            .min(Duration::from_millis(200));
+            .min(Duration::from_millis(100));
         if let Some((n, src)) = resp.recv(&mut buf, wait) {
-            let flags = u16::from_be_bytes([buf[2], buf[3]]);
-            let is_query = (flags & 0x8000) == 0;
-            if is_query && query_matches_airplay(&buf[..n], &cfg) {
-                resp.answer(&cfg, src);
+            let is_query = buf[2] & 0x80 == 0;
+            if is_query && visible {
+                if let Some(q) = airplay_question(&buf[..n], &cfg) {
+                    resp.answer(&cfg, src, q.wants_direct_reply);
+                }
             }
         }
     }
 
     // Paquete Goodbye (TTL = 0) al cerrar la app
-    resp.announce(&cfg, 0);
+    if visible {
+        resp.announce(&cfg, 0);
+    }
     Ok(())
 }
 
@@ -364,10 +399,19 @@ fn service_owner(pkt: &[u8], instance: &str) -> Option<String> {
     None
 }
 
-fn query_matches_airplay(pkt: &[u8], cfg: &MdnsConfig) -> bool {
+/// Una consulta que nos incumbe.
+#[derive(Debug, PartialEq, Eq)]
+struct Question {
+    /// Pide que se le conteste directo (bit QU, RFC 6762 §5.4).
+    wants_direct_reply: bool,
+}
+
+/// Busca en una consulta mDNS alguna pregunta sobre este receptor.
+fn airplay_question(pkt: &[u8], cfg: &MdnsConfig) -> Option<Question> {
     let qdcount = u16::from_be_bytes([pkt[4], pkt[5]]) as usize;
     let mut pos = 12usize;
     let host_fqdn = format!("{}.local", cfg.hostname).to_ascii_lowercase();
+    let mut found: Option<Question> = None;
 
     for _ in 0..qdcount.min(32) {
         let Some((name, next_pos)) = parse_dns_name(pkt, pos) else {
@@ -378,22 +422,22 @@ fn query_matches_airplay(pkt: &[u8], cfg: &MdnsConfig) -> bool {
             break;
         }
         let qtype = u16::from_be_bytes([pkt[pos], pkt[pos + 1]]);
+        let wants_direct_reply = pkt[pos + 2] & 0x80 != 0;
         pos += 4;
 
         let lower = name.to_ascii_lowercase();
-        if lower == "_airplay._tcp.local"
+        let is_ours = lower == "_airplay._tcp.local"
             || lower == "_raop._tcp.local"
             || lower == "_services._dns-sd._udp.local"
             || lower == host_fqdn
             || lower.ends_with("._airplay._tcp.local")
-            || lower.ends_with("._raop._tcp.local")
-        {
-            if matches!(qtype, TYPE_PTR | TYPE_SRV | TYPE_TXT | TYPE_A | TYPE_ANY) {
-                return true;
-            }
+            || lower.ends_with("._raop._tcp.local");
+        if is_ours && matches!(qtype, TYPE_PTR | TYPE_SRV | TYPE_TXT | TYPE_A | TYPE_ANY) {
+            let before = found.is_some_and(|q| q.wants_direct_reply);
+            found = Some(Question { wants_direct_reply: wants_direct_reply || before });
         }
     }
-    false
+    found
 }
 
 fn parse_dns_name(pkt: &[u8], start: usize) -> Option<(String, usize)> {
@@ -607,10 +651,32 @@ mod tests {
         // Un equipo que se despide (TTL 0) ya no es dueño; una consulta tampoco cuenta
         assert_eq!(service_owner(&build_announcement_packet(&sample(), ip, 0), instance), None);
         assert_eq!(service_owner(&build_query_packet(instance), instance), None);
-        assert!(query_matches_airplay(&build_query_packet(instance), &sample()));
         // Paquetes cortados: nunca debe fallar
         for n in 0..pkt.len() {
             let _ = service_owner(&pkt[..n], instance);
+        }
+    }
+
+    #[test]
+    fn answers_only_what_concerns_us_and_directly_when_asked() {
+        let ask = |name: &str, direct: bool| {
+            let mut q = build_query_packet(name);
+            let class = q.len() - 2;
+            q[class] |= if direct { 0x80 } else { 0 };
+            airplay_question(&q, &sample()).map(|q| q.wants_direct_reply)
+        };
+        assert_eq!(ask("_airplay._tcp.local", false), Some(false));
+        assert_eq!(ask("_airplay._tcp.local", true), Some(true), "así pregunta el iPhone al abrir la lista");
+        assert_eq!(ask("Umbral-iPhone-DDEEFF.local", true), Some(true));
+        assert_eq!(ask("_ipp._tcp.local", true), None);
+        // Varias preguntas juntas: basta con que una de las nuestras lo pida
+        let (a, b) = (build_query_packet("_ipp._tcp.local"), build_query_packet("_raop._tcp.local"));
+        let mut both = [&a[..], &b[12..]].concat();
+        both[5] = 2;
+        *both.iter_mut().rev().nth(1).unwrap() |= 0x80;
+        assert_eq!(airplay_question(&both, &sample()), Some(Question { wants_direct_reply: true }));
+        for n in 12..both.len() {
+            let _ = airplay_question(&both[..n], &sample());
         }
     }
 }

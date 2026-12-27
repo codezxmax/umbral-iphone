@@ -1,12 +1,14 @@
 //! Interfaz limpia y enchufable para el proveedor FairPlay (`/fp-setup` y descifrado de `ekey`).
 //!
-//! Soporta dos modos sin dependencias externas:
-//! 1. `DllFairPlayProvider`: carga automáticamente `fairplay.dll` mediante Win32
-//!    `LoadLibraryW` / `GetProcAddress` (ver `fairplay_abi.h` para la ABI C).
-//! 2. `UnconfiguredFairPlay`: modo de respaldo cuando `fairplay.dll` no está presente.
+//! `DllFairPlayProvider` carga `fairplay.dll` mediante Win32 `LoadLibraryW` / `GetProcAddress`, sin
+//! dependencias externas (ver `fairplay_abi.h` para la ABI C). `Finder` la busca, e `install` guarda
+//! la que elija el usuario.
 
+use crate::config::appdata_dir;
 use std::ffi::{c_int, c_void};
+use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 /// Los errores de `fairplay.dll` son un detalle técnico corto, sin idioma (ej. `fp_setup() = -3`): la
 /// ventana les agrega la explicación traducida.
@@ -19,28 +21,6 @@ pub trait FairPlayProvider: Send {
 
     /// Reinicia el estado interno al desconectarse el cliente.
     fn reset(&mut self);
-}
-
-/// Implementación por defecto cuando no hay un proveedor FairPlay conectado.
-#[derive(Default)]
-pub struct UnconfiguredFairPlay;
-
-impl FairPlayProvider for UnconfiguredFairPlay {
-    fn setup_stage(&mut self, request: &[u8]) -> Result<Vec<u8>, String> {
-        let stage = request.get(6).copied().unwrap_or(0);
-        Err(format!(
-            "El iPhone solicitó FairPlay DRM (/fp-setup etapa {}, {} bytes). \
-             Coloca `fairplay.dll` junto al ejecutable (ver fairplay_abi.h) para activar el video.",
-            stage,
-            request.len()
-        ))
-    }
-
-    fn decrypt_ekey(&self, _ekey: &[u8]) -> Result<[u8; 16], String> {
-        Err("fairplay.dll no cargada: no se puede descifrar ekey.".into())
-    }
-
-    fn reset(&mut self) {}
 }
 
 // ============================================================================
@@ -67,16 +47,11 @@ pub struct DllFairPlayProvider {
     fn_reset: Option<FnFpReset>,
     fn_setup: FnFpSetup,
     fn_decrypt_ekey: FnFpDecryptEkey,
-    loaded_path: PathBuf,
 }
 
 unsafe impl Send for DllFairPlayProvider {}
 
 impl DllFairPlayProvider {
-    pub fn loaded_path(&self) -> &Path {
-        &self.loaded_path
-    }
-
     /// Intenta cargar una DLL con la ABI definida en `fairplay_abi.h`.
     pub fn load(path: &Path) -> Result<Self, String> {
         let wide: Vec<u16> = path
@@ -155,7 +130,6 @@ impl DllFairPlayProvider {
                 fn_reset,
                 fn_setup,
                 fn_decrypt_ekey,
-                loaded_path: path.to_path_buf(),
             })
         }
     }
@@ -213,44 +187,106 @@ impl Drop for DllFairPlayProvider {
     }
 }
 
-/// Busca y carga `fairplay.dll` automáticamente (por CLI, junto al `.exe` o en el directorio actual).
-///
-/// Sin DLL utilizable devuelve el proveedor de respaldo y, si había una pero no cargó, el motivo.
-pub fn load_default_provider(
-    explicit_path: Option<&str>,
-) -> (Box<dyn FairPlayProvider>, Result<PathBuf, Option<String>>) {
-    let mut failure = None;
-    let mut candidates = Vec::new();
-    if let Some(p) = explicit_path {
-        candidates.push(PathBuf::from(p));
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            candidates.push(dir.join("fairplay.dll"));
-        }
-    }
-    if let Some(appdata) = std::env::var_os("APPDATA") {
-        candidates.push(PathBuf::from(appdata).join("Umbral iPhone").join("fairplay.dll"));
-    }
-    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        candidates.push(PathBuf::from(local).join("Umbral iPhone").join("fairplay.dll"));
-    }
-    candidates.push(PathBuf::from("fairplay.dll"));
+const DLL_NAME: &str = "fairplay.dll";
 
-    for path in candidates {
-        if path.exists() {
-            match DllFairPlayProvider::load(&path) {
-                Ok(prov) => {
-                    let loaded = prov.loaded_path().to_path_buf();
-                    return (Box::new(prov), Ok(loaded));
-                }
+/// Busca `fairplay.dll` tantas veces como haga falta: puede aparecer con la app ya abierta.
+pub struct Finder {
+    places: Vec<PathBuf>,
+    /// Las que ya fallaron, con su tamaño y fecha: no se reintentan mientras no cambien.
+    rejected: Vec<(PathBuf, (u64, Option<SystemTime>), String)>,
+}
+
+impl Finder {
+    /// Lugares, en orden: el indicado al abrir la app, junto al `.exe`, los datos de usuario de la app
+    /// y la carpeta desde la que se abrió. Se fijan aquí: la carpeta actual cambia mientras el usuario
+    /// navega en un diálogo de Windows, y no hay que cargar una DLL solo porque pasó por su carpeta.
+    pub fn new(explicit_path: Option<&str>) -> Self {
+        let beside_exe = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join(DLL_NAME)));
+        let local = std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("Umbral iPhone").join(DLL_NAME));
+        let places = explicit_path
+            .map(|p| std::path::absolute(p).unwrap_or_else(|_| p.into()))
+            .into_iter()
+            .chain(beside_exe)
+            .chain(appdata_dir().map(|d| d.join(DLL_NAME)))
+            .chain(local)
+            .chain(std::env::current_dir().ok().map(|d| d.join(DLL_NAME)))
+            .collect();
+        Self { places, rejected: Vec::new() }
+    }
+
+    /// Carga la primera que sirva. El error es `None` si no hay ninguna, o el motivo por el que falló
+    /// la que hay.
+    pub fn load(&mut self) -> Result<(Box<dyn FairPlayProvider>, PathBuf), Option<String>> {
+        let mut problem = None;
+        for path in &self.places {
+            let Ok(meta) = fs::metadata(path) else {
+                continue;
+            };
+            let stamp = (meta.len(), meta.modified().ok());
+            if let Some((.., reason)) = self.rejected.iter().find(|(p, s, _)| p == path && *s == stamp) {
+                problem.get_or_insert_with(|| reason.clone());
+                continue;
+            }
+            self.rejected.retain(|(p, ..)| p != path);
+            match DllFairPlayProvider::load(path) {
+                Ok(provider) => return Ok((Box::new(provider), path.clone())),
                 Err(e) => {
                     eprintln!("[FairPlay] Error cargando {}: {}", path.display(), e);
-                    failure.get_or_insert(e);
+                    self.rejected.push((path.clone(), stamp, e.clone()));
+                    problem.get_or_insert(e);
                 }
             }
         }
+        Err(problem)
+    }
+}
+
+/// Guarda la DLL que eligió el usuario entre los datos de la app, donde `Finder` la encuentra y donde
+/// sobrevive a las actualizaciones. Antes comprueba que sirva.
+pub fn install(chosen: &Path) -> Result<(), String> {
+    drop(DllFairPlayProvider::load(chosen)?);
+    let dir = appdata_dir().ok_or("%APPDATA%")?;
+    let target = dir.join(DLL_NAME);
+    if fs::canonicalize(chosen).ok() == fs::canonicalize(&target).ok() {
+        return Ok(());
+    }
+    fs::create_dir_all(&dir)
+        .and_then(|_| fs::copy(chosen, &target))
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_looks_in_places_fixed_at_start() {
+        let finder = Finder::new(Some("mi.dll"));
+        assert!(finder.places.iter().all(|p| p.is_absolute()), "{:?}", finder.places);
+        assert!(finder.places[0].ends_with("mi.dll"));
     }
 
-    (Box::new(UnconfiguredFairPlay), Err(failure))
+    #[test]
+    fn a_dll_that_does_not_work_is_reported_until_it_is_replaced() {
+        let dir = std::env::temp_dir().join(format!("umbral_fairplay_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let dll = dir.join(DLL_NAME);
+        let mut finder = Finder { places: vec![dir.join("no-existe.dll"), dll.clone()], rejected: Vec::new() };
+        assert_eq!(finder.load().err(), Some(None), "no hay ninguna");
+
+        fs::write(&dll, b"esto no es una DLL").unwrap();
+        let reason = finder.load().err().unwrap().expect("hay una, pero no sirve");
+        assert!(reason.starts_with("LoadLibrary: "), "{}", reason);
+        assert_eq!(finder.load().err(), Some(Some(reason)));
+        assert_eq!(finder.rejected.len(), 1);
+        assert!(install(&dll).is_err(), "no se guarda una que no sirve");
+
+        // Una DLL de verdad, pero de otra cosa: tampoco sirve, y se vuelve a revisar porque cambió
+        let other = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32").join("version.dll");
+        fs::copy(other, &dll).unwrap();
+        assert_eq!(finder.load().err(), Some(Some("GetProcAddress: fp_create".into())));
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(finder.load().err(), Some(None));
+    }
 }

@@ -20,13 +20,14 @@ mod bplist;
 mod config;
 mod crypto;
 mod fairplay;
+mod firewall;
 mod h264_mf;
 mod i18n;
 mod mdns;
 mod net;
 mod win32_window;
 
-use airplay::{AirPlayConfig, AirPlayEvent};
+use airplay::{AirPlayConfig, AirPlayEvent, FrontDesk};
 use audio::AudioIssue;
 use config::AppConfig;
 use crypto::{sha512, to_hex, Ed25519Keypair};
@@ -73,14 +74,82 @@ fn short_error(e: &std::io::Error) -> String {
         .map_or_else(|| e.to_string(), |code| format!("error {}", code))
 }
 
+/// Vigila lo que puede impedir que el iPhone llegue o que se oiga, y lo muestra en la ventana.
+fn watch_health(ui: &SharedUiState, reached: &AtomicBool, running: &AtomicBool, control_port: u16) {
+    if !audio::ffmpeg_available() {
+        println!("[Audio] ffmpeg no encontrado: la duplicación de pantalla no tendrá sonido.");
+        ui.report_issue(Issue::NoFfmpeg);
+    }
+    let Some(fw) = firewall::Firewall::open() else {
+        return;
+    };
+    let mut was_blocked = false;
+    while running.load(Ordering::Relaxed) {
+        // Si ya entró otro equipo de la red, el Firewall no estorba: no hay nada que avisar
+        let blocked = !reached.load(Ordering::Relaxed)
+            && fw.blocks_us(control_port, mdns::MDNS_PORT).unwrap_or(false);
+        if blocked != was_blocked {
+            was_blocked = blocked;
+            println!("[Firewall] Windows {} las conexiones a esta app", if blocked { "bloquea" } else { "permite" });
+            if blocked {
+                ui.report_issue(Issue::Firewall);
+            } else {
+                ui.resolve_issue(&Issue::Firewall);
+            }
+        }
+        // Bloqueada, se revisa seguido: el aviso debe desaparecer en cuanto se permita
+        for _ in 0..if blocked { 5 } else { 50 } {
+            if running.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+}
+
+/// Carga `fairplay.dll`. Si falta o falla, lo muestra en la ventana y espera a que aparezca una que
+/// sirva, sin necesidad de reiniciar. Devuelve `None` si la app se cierra antes.
+fn wait_for_fairplay(
+    explicit_path: Option<&str>,
+    ui: &SharedUiState,
+    running: &AtomicBool,
+) -> Option<Box<dyn fairplay::FairPlayProvider>> {
+    let mut finder = fairplay::Finder::new(explicit_path);
+    let mut last_problem = None;
+    while running.load(Ordering::Relaxed) {
+        match finder.load() {
+            Ok((provider, path)) => {
+                println!("[FairPlay] Proveedor DLL cargado: {}", path.display());
+                ui.resolve_issue(&Issue::NoFairplay);
+                return Some(provider);
+            }
+            Err(problem) => {
+                if last_problem.as_ref() != Some(&problem) {
+                    println!("[FairPlay] fairplay.dll: {}", problem.as_deref().unwrap_or("no encontrada"));
+                    ui.report_issue(problem.clone().map_or(Issue::NoFairplay, Issue::FairplayLoad));
+                    last_problem = Some(problem);
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(400));
+    }
+    None
+}
+
 fn main() {
+    // Copia con permisos de administrador que solo corrige el Firewall (ver `firewall.rs`)
+    if std::env::args().nth(1).as_deref() == Some(firewall::FIX_ARG) {
+        std::process::exit(firewall::allow_this_program());
+    }
+
     // Antes de crear cualquier ventana
     win32_window::enable_dpi_awareness();
 
     let (service_name, fairplay_dll_arg, api_port) = parse_cli();
-    let local_ip = Some(mdns::detect_local_ipv4()).filter(|ip| !ip.is_loopback());
     let control_port: u16 = 7000;
     let video_port: u16 = 7100;
+    // Lo primero: así el puerto ya atiende cuando el iPhone descubre este PC
+    let listener = airplay::listen(control_port);
+    let local_ip = Some(mdns::detect_local_ipv4()).filter(|ip| !ip.is_loopback());
 
     // Identidad propia de esta instalación: dos PC en la misma red no deben confundirse
     let keypair = Ed25519Keypair::from_seed(config::load_or_create_identity());
@@ -125,6 +194,9 @@ fn main() {
     let local_volume_pct = Arc::new(AtomicU32::new(saved_cfg.volume_pct));
     let muted = Arc::new(AtomicBool::new(saved_cfg.muted));
     let shared_name = Arc::new(Mutex::new(service_name.clone()));
+    // `ready`: el iPhone ya puede duplicar pantalla. `reached`: ya llegó una conexión de otro equipo.
+    let ready = Arc::new(AtomicBool::new(false));
+    let reached = Arc::new(AtomicBool::new(false));
     let ui_state = SharedUiState::new(
         shared_name.clone(),
         local_ip,
@@ -146,6 +218,7 @@ fn main() {
         pi_uuid: pi_uuid.clone(),
     };
     let mdns_running = running.clone();
+    let mdns_ready = ready.clone();
     let mdns_ui = ui_state.clone();
     let mdns_name = shared_name.clone();
     let mdns_thread = std::thread::spawn(move || {
@@ -158,7 +231,7 @@ fn main() {
             }
             MdnsEvent::NetworkChanged(ip) => mdns_ui.set_local_ip(ip),
         };
-        if let Err(e) = mdns::run_mdns_responder(mdns_cfg, mdns_running, &on_event) {
+        if let Err(e) = mdns::run_mdns_responder(mdns_cfg, mdns_running, mdns_ready, &on_event) {
             eprintln!("[mDNS] Error iniciando mDNS (UDP 5353): {}", e);
             mdns_ui.report_issue(Issue::Discovery(short_error(&e)));
         }
@@ -178,7 +251,6 @@ fn main() {
     // 2. Hilo de decodificación H.264 (Media Foundation COM) + Servidor AirPlay (TCP 7000)
     let airplay_cfg = Arc::new(AirPlayConfig {
         service_name: shared_name,
-        control_port,
         video_port,
         mac_colon,
         pi_uuid,
@@ -186,18 +258,36 @@ fn main() {
         audio_delay_ms,
         local_volume_pct,
         muted,
+        ready: ready.clone(),
+        reached: reached.clone(),
     });
 
     let ap_running = running.clone();
     let ap_ui = ui_state.clone();
 
     let airplay_thread = std::thread::spawn(move || {
+        let listener = match listener {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!("[AirPlay] Error abriendo TCP {}: {}", control_port, e);
+                ap_ui.report_issue(Issue::Port(control_port, short_error(&e)));
+                return;
+            }
+        };
+        let desk = FrontDesk::open(listener, airplay_cfg.clone(), ap_running.clone());
+        let Some(fairplay) = wait_for_fairplay(fairplay_dll_arg.as_deref(), &ap_ui, &ap_running) else {
+            return desk.close();
+        };
+        // Desde aquí el iPhone nos ve; si conecta antes de que termine lo que sigue, espera un instante
+        airplay_cfg.ready.store(true, Ordering::Relaxed);
+
         let decoder = match H264Decoder::new() {
             Ok(d) => Arc::new(Mutex::new(d)),
             Err(e) => {
                 eprintln!("[H264] Error inicializando decodificador H.264: {}", e);
+                airplay_cfg.ready.store(false, Ordering::Relaxed);
                 ap_ui.report_issue(Issue::Decoder(e));
-                return;
+                return desk.close();
             }
         };
 
@@ -324,29 +414,18 @@ fn main() {
             }
         });
 
-        if !audio::ffmpeg_available() {
-            println!("[Audio] ffmpeg no encontrado: la duplicación de pantalla no tendrá sonido.");
-            ap_ui.report_issue(Issue::NoFfmpeg);
+        if let Err(e) = desk.run_sessions(&airplay_cfg, fairplay, &ap_running, &on_event) {
+            eprintln!("[AirPlay] Error abriendo los puertos de video y audio: {}", e);
+            airplay_cfg.ready.store(false, Ordering::Relaxed);
+            ap_ui.report_issue(Issue::Port(video_port, short_error(&e)));
         }
-        let (fairplay, loaded_dll) = fairplay::load_default_provider(fairplay_dll_arg.as_deref());
-        match loaded_dll {
-            Ok(path) => println!("[FairPlay] Proveedor DLL cargado: {}", path.display()),
-            Err(None) => {
-                println!("[FairPlay] fairplay.dll no encontrada (colócala junto al .exe o usa --fairplay <ruta>).");
-                ap_ui.report_issue(Issue::NoFairplay);
-            }
-            Err(Some(reason)) => ap_ui.report_issue(Issue::FairplayLoad(reason)),
-        }
+    });
 
-        if let Err(e) = airplay::run_airplay_server(
-            airplay_cfg,
-            fairplay,
-            ap_running,
-            on_event,
-        ) {
-            eprintln!("[AirPlay] Error abriendo servidor AirPlay TCP {}: {}", control_port, e);
-            ap_ui.report_issue(Issue::Port(control_port, short_error(&e)));
-        }
+    // 3. Hilo que vigila el Firewall y las piezas que faltan
+    let health_ui = ui_state.clone();
+    let health_running = running.clone();
+    let health_thread = std::thread::spawn(move || {
+        watch_health(&health_ui, &reached, &health_running, control_port);
     });
 
     if let Err(e) = win32_window::run_window_loop(ui_state) {
@@ -357,4 +436,5 @@ fn main() {
     let _ = mdns_thread.join();
     let _ = api_thread.join();
     let _ = airplay_thread.join();
+    let _ = health_thread.join();
 }

@@ -7,7 +7,7 @@ use crate::crypto::Aes128Cbc;
 use crate::net::{self, Activity};
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::net::{SocketAddr, UdpSocket};
 use std::os::windows::io::AsRawSocket;
 use std::os::windows::process::CommandExt;
@@ -1154,6 +1154,44 @@ fn effective_gain(
     (ap_gain * local_pct).clamp(0.0, 1.0)
 }
 
+/// Abre ffmpeg listo para recibir AAC-ELD en FLV y devolver PCM de 16 bits estéreo a 44,1 kHz. Usa el
+/// que se instala junto a la app o, si no está, el del `PATH`.
+fn spawn_ffmpeg() -> io::Result<Child> {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-fflags",
+            "nobuffer",
+            "-flags",
+            "low_delay",
+            "-probesize",
+            "32",
+            "-analyzeduration",
+            "0",
+            "-f",
+            "flv",
+            "-i",
+            "pipe:0",
+            "-f",
+            "s16le",
+            "-ac",
+            "2",
+            "-ar",
+            "44100",
+            "-flush_packets",
+            "1",
+            "pipe:1",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+}
+
 impl FfmpegEldPipe {
     fn start(
         volume_bits: Arc<AtomicU32>,
@@ -1164,40 +1202,8 @@ impl FfmpegEldPipe {
         session_active: Arc<AtomicBool>,
         app_running: Arc<AtomicBool>,
     ) -> Result<Self, String> {
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let mut child = Command::new("ffmpeg")
-            .args([
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-fflags",
-                "nobuffer",
-                "-flags",
-                "low_delay",
-                "-probesize",
-                "32",
-                "-analyzeduration",
-                "0",
-                "-f",
-                "flv",
-                "-i",
-                "pipe:0",
-                "-f",
-                "s16le",
-                "-ac",
-                "2",
-                "-ar",
-                "44100",
-                "-flush_packets",
-                "1",
-                "pipe:1",
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-            .map_err(|e| format!("No se pudo iniciar ffmpeg para AAC-ELD: {}", e))?;
+        let mut child =
+            spawn_ffmpeg().map_err(|e| format!("No se pudo iniciar ffmpeg para AAC-ELD: {}", e))?;
 
         let mut stdin = child.stdin.take();
         if let Some(ref mut s) = stdin {
@@ -1515,6 +1521,42 @@ mod tests {
         let middle = &samples[samples.len() / 3..samples.len() * 2 / 3];
         let rms = (middle.iter().map(|&s| (s as f64).powi(2)).sum::<f64>() / middle.len() as f64).sqrt();
         assert!((6500.0..8100.0).contains(&rms), "volumen inesperado: {:.0}", rms);
+    }
+
+    /// El ffmpeg.exe que se instala con la app debe entender el sonido tal como lo manda el iPhone.
+    #[test]
+    #[ignore = "necesita ffmpeg.exe: corre en el CI con --include-ignored"]
+    fn ffmpeg_decodes_what_the_iphone_sends() {
+        // AAC-ELD: 1 kHz a la izquierda y 500 Hz, a la mitad de volumen, a la derecha.
+        // Cada paquete va precedido de su largo (u16).
+        let clip = include_bytes!("testdata/tones.eld");
+        let mut child = spawn_ffmpeg().expect("ffmpeg.exe junto al programa o en el PATH");
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(&build_flv_aac_eld_header()).unwrap();
+        let (mut pos, mut packets) = (0usize, 0u32);
+        while pos < clip.len() {
+            let len = u16::from_le_bytes([clip[pos], clip[pos + 1]]) as usize;
+            let tag = wrap_aac_eld_flv_tag(&clip[pos + 2..][..len], packets * 480 * 1000 / 44100);
+            stdin.write_all(&tag).unwrap();
+            pos += 2 + len;
+            packets += 1;
+        }
+        drop(stdin);
+        let pcm = child.wait_with_output().unwrap().stdout;
+        let samples: Vec<[i16; 2]> = pcm
+            .chunks_exact(4)
+            .map(|b| [i16::from_le_bytes([b[0], b[1]]), i16::from_le_bytes([b[2], b[3]])])
+            .collect();
+        assert!(samples.len() >= (packets as usize - 2) * 480, "{} paquetes, {} muestras", packets, samples.len());
+
+        let middle = &samples[samples.len() / 4..samples.len() * 3 / 4];
+        for (channel, hz, level) in [(0, 1000.0, 14142.0), (1, 500.0, 7071.0)] {
+            let rms = (middle.iter().map(|s| (s[channel] as f64).powi(2)).sum::<f64>() / middle.len() as f64).sqrt();
+            let crossings = middle.windows(2).filter(|w| (w[0][channel] < 0) != (w[1][channel] < 0)).count();
+            let measured = crossings as f64 / 2.0 / (middle.len() as f64 / 44100.0);
+            assert!((rms / level - 1.0).abs() < 0.05, "canal {}: volumen {:.0}", channel, rms);
+            assert!((measured / hz - 1.0).abs() < 0.03, "canal {}: {:.0} Hz", channel, measured);
+        }
     }
 
     /// Frame ALAC estéreo de 16 bits sin comprimir (formato "escape"): no depende de un codificador

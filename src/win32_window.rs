@@ -45,6 +45,12 @@ const WM_ERASEBKGND: u32 = 0x0014;
 const WM_GETMINMAXINFO: u32 = 0x0024;
 const WM_NCCALCSIZE: u32 = 0x0083;
 const WM_NCHITTEST: u32 = 0x0084;
+const WM_NCPAINT: u32 = 0x0085;
+const WM_NCACTIVATE: u32 = 0x0086;
+/// Sin documentar: Windows los usa para dibujar el marco con el tema clásico.
+const WM_NCUAHDRAWCAPTION: u32 = 0x00AE;
+const WM_NCUAHDRAWFRAME: u32 = 0x00AF;
+const WM_SETCURSOR: u32 = 0x0020;
 const WM_NCLBUTTONDBLCLK: u32 = 0x00A3;
 const WM_NCRBUTTONUP: u32 = 0x00A5;
 const WM_KEYDOWN: u32 = 0x0100;
@@ -88,6 +94,7 @@ const WMSZ_BOTTOM: usize = 6;
 const WMSZ_BOTTOMLEFT: usize = 7;
 const WMSZ_BOTTOMRIGHT: usize = 8;
 
+const VK_RETURN: usize = 0x0D;
 const VK_ESCAPE: usize = 0x1B;
 const VK_E: usize = 0x45;
 const VK_F: usize = 0x46;
@@ -106,6 +113,7 @@ const VK_ADD: usize = 0x6B;
 const VK_SUBTRACT: usize = 0x6D;
 
 const IDC_ARROW: usize = 32512;
+const IDC_HAND: usize = 32649;
 const GWL_STYLE: i32 = -16;
 const GWL_EXSTYLE: i32 = -20;
 const MONITOR_DEFAULTTONEAREST: u32 = 2;
@@ -357,6 +365,8 @@ extern "system" {
     fn DispatchMessageW(lp_msg: *const Msg) -> isize;
     fn PostQuitMessage(n_exit_code: i32);
     fn DefWindowProcW(hwnd: isize, msg: u32, w_param: usize, l_param: isize) -> isize;
+    fn SetCursor(cursor: isize) -> isize;
+    fn ClientToScreen(hwnd: isize, lp_point: *mut Point) -> i32;
     fn LoadCursorW(h_instance: isize, lp_cursor_name: *const u16) -> isize;
     fn LoadIconW(h_instance: isize, lp_icon_name: *const u16) -> isize;
     fn BeginPaint(hwnd: isize, lp_paint: *mut PaintStruct) -> isize;
@@ -412,6 +422,39 @@ extern "system" {
     fn EmptyClipboard() -> i32;
     fn SetClipboardData(u_format: u32, h_mem: isize) -> isize;
     fn CloseClipboard() -> i32;
+}
+
+/// `OPENFILENAMEW`: los campos sin uso conservan su lugar.
+#[repr(C)]
+struct OpenFileNameW {
+    size: u32,
+    owner: isize,
+    instance: isize,
+    filter: *const u16,
+    custom_filter: *mut u16,
+    max_custom_filter: u32,
+    filter_index: u32,
+    file: *mut u16,
+    max_file: u32,
+    file_title: *mut u16,
+    max_file_title: u32,
+    initial_dir: *const u16,
+    title: *const u16,
+    flags: u32,
+    file_offset: u16,
+    file_extension: u16,
+    default_extension: *const u16,
+    custom_data: isize,
+    hook: *const c_void,
+    template: *const u16,
+    reserved1: *mut c_void,
+    reserved2: u32,
+    flags_ex: u32,
+}
+
+#[link(name = "comdlg32")]
+extern "system" {
+    fn GetOpenFileNameW(ofn: *mut OpenFileNameW) -> i32;
 }
 
 #[link(name = "gdi32")]
@@ -729,6 +772,8 @@ pub struct UiSnapshot {
 pub enum Issue {
     NoFairplay,
     NoFfmpeg,
+    /// Windows bloquea las conexiones que llegan a esta app.
+    Firewall,
     /// `fairplay.dll` falló durante una sesión: se olvida en cuanto vuelve a haber video.
     FairplaySession(String),
     /// `fairplay.dll` existe pero no se pudo cargar.
@@ -738,19 +783,50 @@ pub enum Issue {
     Port(u16, String),
 }
 
+/// Lo que se puede resolver con un botón desde la pantalla de espera.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IdleAction {
+    ChooseFairplay,
+    AllowFirewall,
+}
+
+impl IdleAction {
+    fn label(self, s: &'static Strings) -> &'static str {
+        match self {
+            IdleAction::ChooseFairplay => s.act_fairplay,
+            IdleAction::AllowFirewall => s.act_firewall,
+        }
+    }
+}
+
 impl Issue {
-    /// Impide funcionar hasta reiniciar: ningún aviso posterior debe taparlo.
-    fn is_fatal(&self) -> bool {
-        matches!(
-            self,
-            Issue::FairplayLoad(_) | Issue::Decoder(_) | Issue::Discovery(_) | Issue::Port(..)
-        )
+    /// Del que más impide usar la app al que menos: se muestra el primero. Los de un mismo nivel se
+    /// reemplazan entre sí.
+    fn level(&self) -> u8 {
+        match self {
+            Issue::Port(..) => 0,
+            Issue::Decoder(_) => 1,
+            Issue::NoFairplay | Issue::FairplayLoad(_) => 2,
+            Issue::Discovery(_) => 3,
+            Issue::Firewall => 4,
+            Issue::FairplaySession(_) => 5,
+            Issue::NoFfmpeg => 6,
+        }
+    }
+
+    fn action(&self) -> Option<IdleAction> {
+        match self {
+            Issue::NoFairplay | Issue::FairplayLoad(_) => Some(IdleAction::ChooseFairplay),
+            Issue::Firewall => Some(IdleAction::AllowFirewall),
+            _ => None,
+        }
     }
 
     fn text(&self, s: &Strings) -> String {
         match self {
             Issue::NoFairplay => s.no_fairplay.to_string(),
             Issue::NoFfmpeg => s.no_ffmpeg.to_string(),
+            Issue::Firewall => s.firewall_blocked.to_string(),
             Issue::FairplaySession(e) | Issue::FairplayLoad(e) => fill(s.err_fairplay, &[e]),
             Issue::Decoder(e) => fill(s.err_decoder, &[e]),
             Issue::Discovery(e) => fill(s.err_discovery, &[e]),
@@ -769,7 +845,12 @@ pub enum Progress {
 pub struct SharedUiState {
     service_name: Arc<Mutex<String>>,
     local_ip: Mutex<Option<Ipv4Addr>>,
-    issue: Mutex<Option<Issue>>,
+    /// Problemas pendientes, del más grave al menos.
+    issues: Mutex<Vec<Issue>>,
+    /// Hay un iPhone conectado: el texto de estado cuenta su avance.
+    in_session: AtomicBool,
+    /// Ya se está resolviendo un problema (diálogo o aviso de Windows abierto).
+    action_running: AtomicBool,
     dpi: AtomicU32,
     pub status_text: Mutex<String>,
     pub window_title: Mutex<String>,
@@ -819,7 +900,9 @@ impl SharedUiState {
         Arc::new(Self {
             service_name,
             local_ip: Mutex::new(local_ip),
-            issue: Mutex::new(None),
+            issues: Mutex::new(Vec::new()),
+            in_session: AtomicBool::new(false),
+            action_running: AtomicBool::new(false),
             dpi: AtomicU32::new(96),
             status_text: Mutex::new(init_status),
             window_title: Mutex::new("Umbral iPhone".to_string()),
@@ -885,46 +968,64 @@ impl SharedUiState {
         }
     }
 
-    /// Registra un problema para que siga a la vista aunque el iPhone se desconecte.
-    /// No reemplaza uno más importante.
+    /// Registra un problema para que siga a la vista aunque el iPhone se desconecte. Se muestra el más
+    /// grave de los pendientes.
     pub fn report_issue(&self, issue: Issue) {
-        if let Ok(mut slot) = self.issue.lock() {
-            let keep = match &*slot {
-                Some(Issue::NoFairplay) => !issue.is_fatal(),
-                Some(current) => current.is_fatal(),
-                None => false,
-            };
-            if !keep {
-                *slot = Some(issue);
-            }
+        let is_from_session = matches!(issue, Issue::FairplaySession(_));
+        if let Ok(mut all) = self.issues.lock() {
+            all.retain(|i| i.level() != issue.level());
+            all.push(issue);
+            all.sort_by_key(Issue::level);
         }
-        self.show_idle_status();
+        if is_from_session || !self.in_session.load(Ordering::Relaxed) {
+            self.show_idle_status();
+        }
+    }
+
+    /// Ese problema, u otro de su mismo nivel, quedó resuelto.
+    pub fn resolve_issue(&self, issue: &Issue) {
+        let resolved = self.issues.lock().is_ok_and(|mut all| {
+            let before = all.len();
+            all.retain(|i| i.level() != issue.level());
+            all.len() < before
+        });
+        if resolved && !self.in_session.load(Ordering::Relaxed) {
+            self.show_idle();
+        }
+    }
+
+    fn top_issue(&self) -> Option<Issue> {
+        self.issues.lock().ok().and_then(|all| all.first().cloned())
+    }
+
+    /// Botón que ofrece ahora la pantalla de espera, si hay algo que resolver.
+    fn idle_action(&self) -> Option<IdleAction> {
+        let waiting = !self.in_session.load(Ordering::Relaxed)
+            && self.latest_frame.lock().is_ok_and(|f| f.is_none());
+        self.top_issue().filter(|_| waiting)?.action()
     }
 
     /// Hay video: cualquier error previo de la sesión ya no aplica.
     pub fn clear_session_issue(&self) {
-        if let Ok(mut slot) = self.issue.lock() {
-            if matches!(*slot, Some(Issue::FairplaySession(_))) {
-                *slot = None;
-            }
-        }
+        self.resolve_issue(&Issue::FairplaySession(String::new()));
     }
 
     /// Estado en reposo: el problema pendiente o "esperando iPhone".
     fn show_idle_status(&self) {
         let s = tr(self.lang());
-        let issue = self.issue.lock().ok().and_then(|i| i.clone());
-        self.set_status(issue.map_or(s.waiting_status.to_string(), |i| i.text(s)));
+        self.set_status(self.top_issue().map_or(s.waiting_status.to_string(), |i| i.text(s)));
     }
 
     /// Vuelve al reposo: texto de estado y título.
     pub fn show_idle(&self) {
+        self.in_session.store(false, Ordering::Relaxed);
         self.show_idle_status();
-        let pending_issue = self.issue.lock().is_ok_and(|i| i.is_some());
-        self.set_title_suffix(if pending_issue { "" } else { tr(self.lang()).title_ready });
+        let pending = self.top_issue().is_some();
+        self.set_title_suffix(if pending { "" } else { tr(self.lang()).title_ready });
     }
 
     pub fn show_progress(&self, progress: Progress) {
+        self.in_session.store(true, Ordering::Relaxed);
         let s = tr(self.lang());
         match progress {
             Progress::Connected(peer) => {
@@ -934,18 +1035,14 @@ impl SharedUiState {
             Progress::Verified => self.set_status(s.st_verified),
             Progress::Receiving => {
                 // Si FairPlay falló no llegará ninguna imagen: dejar el motivo a la vista
-                let failed = self
-                    .issue
-                    .lock()
-                    .is_ok_and(|i| matches!(*i, Some(Issue::FairplaySession(_))));
-                if !failed {
+                if !matches!(self.top_issue(), Some(Issue::FairplaySession(_))) {
                     self.set_status(s.st_receiving);
                 }
             }
         }
     }
 
-    /// `fairplay.dll` falta o respondió con error al iPhone.
+    /// `fairplay.dll` respondió con error al iPhone.
     pub fn show_fairplay_failure(&self, detail: String) {
         self.report_issue(Issue::FairplaySession(detail));
         self.set_title_suffix(tr(self.lang()).title_fairplay);
@@ -2008,6 +2105,22 @@ unsafe extern "system" fn wnd_proc(
             }
             0
         }
+        // Windows cree que hay un marco que dibujar (el estilo permite cambiar el tamaño) y al activar
+        // la ventana pintaba su borde gris clásico encima de la app
+        WM_NCACTIVATE => DefWindowProcW(hwnd, msg, w_param, -1),
+        WM_NCPAINT | WM_NCUAHDRAWCAPTION | WM_NCUAHDRAWFRAME => 0,
+        WM_SETCURSOR => {
+            let over = get_state().and_then(|state| {
+                let mut p = Point::default();
+                GetCursorPos(&mut p);
+                action_at(hwnd, &state, p)
+            });
+            if over.is_some() {
+                SetCursor(LoadCursorW(0, IDC_HAND as *const u16));
+                return 1;
+            }
+            DefWindowProcW(hwnd, msg, w_param, l_param)
+        }
         WM_SIZE => {
             // Al acoplar o maximizar cambia la proporción: hay que redibujar todo, no solo lo nuevo
             InvalidateRect(hwnd, null(), 0);
@@ -2090,7 +2203,7 @@ unsafe extern "system" fn wnd_proc(
                 }
 
                 let is_fs = state.fullscreen.lock().map(|f| f.active).unwrap_or(false);
-                if is_fs {
+                if is_fs || action_at(hwnd, &state, Point { x, y }).is_some() {
                     return HTCLIENT;
                 }
             }
@@ -2126,6 +2239,12 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_LBUTTONUP => {
             if let Some(state) = get_state() {
+                let mut p = Point { x: (l_param as i32) << 16 >> 16, y: (l_param as i32) >> 16 };
+                ClientToScreen(hwnd, &mut p);
+                if let Some(action) = action_at(hwnd, &state, p) {
+                    run_idle_action(hwnd, &state, action);
+                    return 0;
+                }
                 if state.overlay_visible.load(Ordering::Relaxed) {
                     let x = (l_param as i32) << 16 >> 16;
                     let y = (l_param as i32) >> 16;
@@ -2361,6 +2480,11 @@ unsafe extern "system" fn wnd_proc(
                 } else if w_param == VK_OEM_MINUS || w_param == VK_SUBTRACT {
                     state.adjust_audio_delay(-25);
                     state.save_config(hwnd);
+                    return 0;
+                } else if w_param == VK_RETURN {
+                    if let Some(action) = state.idle_action() {
+                        run_idle_action(hwnd, &state, action);
+                    }
                     return 0;
                 } else if w_param == VK_ESCAPE {
                     let is_fs = state.fullscreen.lock().map(|f| f.active).unwrap_or(false);
@@ -2879,15 +3003,99 @@ unsafe fn paint_toast(hdc: isize, cw: i32, ch: i32, dpi: u32, text: &str) {
     DeleteObject(pen);
 }
 
+/// Medidas de la pantalla de espera que comparten el dibujo y los clics.
+struct WaitingLayout {
+    compact: bool,
+    pad: i32,
+    phone: Rect,
+    /// Recuadro con el nombre del receptor, que también hace de botón.
+    card: Rect,
+}
+
+fn waiting_layout(cw: i32, ch: i32, dpi: u32) -> WaitingLayout {
+    let z = |v: i32| scale_dpi(v, dpi, 96);
+    let compact = cw < z(250) || ch < z(430);
+    let pad = if compact { z(14) } else { z(24) };
+    let top = (ch / 2 - if compact { z(115) } else { z(190) }).max(z(48));
+    let (phone_w, phone_h) = if compact { (z(42), z(72)) } else { (z(62), z(108)) };
+    let left = cw / 2 - phone_w / 2;
+    let phone = Rect { left, top, right: left + phone_w, bottom: top + phone_h };
+    let card_top = phone.bottom + if compact { z(54) } else { z(84) };
+    let card_h = if compact { z(34) } else { z(44) };
+    let card = Rect { left: pad, top: card_top, right: cw - pad, bottom: card_top + card_h };
+    WaitingLayout { compact, pad, phone, card }
+}
+
+/// El botón de la pantalla de espera, si `screen` (coordenadas de pantalla) cae sobre él.
+unsafe fn action_at(hwnd: isize, state: &SharedUiState, screen: Point) -> Option<IdleAction> {
+    let action = state.idle_action()?;
+    let (mut client, mut p) = (Rect::default(), screen);
+    GetClientRect(hwnd, &mut client);
+    ScreenToClient(hwnd, &mut p);
+    waiting_layout(client.right, client.bottom, state.dpi())
+        .card
+        .contains(p.x, p.y)
+        .then_some(action)
+}
+
+unsafe fn run_idle_action(hwnd: isize, state: &Arc<SharedUiState>, action: IdleAction) {
+    if state.action_running.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    match action {
+        IdleAction::ChooseFairplay => {
+            if let Some(Err(e)) = choose_dll(hwnd).map(|path| crate::fairplay::install(&path)) {
+                eprintln!("[FairPlay] No se pudo usar el archivo elegido: {}", e);
+                state.show_toast_for(tr(state.lang()).toast_fairplay_bad, Duration::from_secs(5));
+            }
+            state.action_running.store(false, Ordering::Relaxed);
+        }
+        // Windows pide permiso de administrador: que la ventana no se congele mientras tanto
+        IdleAction::AllowFirewall => {
+            let ui = state.clone();
+            std::thread::spawn(move || {
+                if !crate::firewall::ask_to_allow_us() {
+                    ui.show_toast(tr(ui.lang()).toast_firewall_denied);
+                }
+                ui.action_running.store(false, Ordering::Relaxed);
+            });
+        }
+    }
+}
+
+/// Diálogo de Windows para elegir la DLL. `None` si se canceló.
+unsafe fn choose_dll(owner: isize) -> Option<PathBuf> {
+    const OFN_HIDEREADONLY: u32 = 0x4;
+    const OFN_NOCHANGEDIR: u32 = 0x8;
+    const OFN_PATHMUSTEXIST: u32 = 0x800;
+    const OFN_FILEMUSTEXIST: u32 = 0x1000;
+    // Pares "texto\0patrón\0", con un cero más al final
+    let filter = to_wide("fairplay.dll\0*.dll\0");
+    let mut file = [0u16; 1024];
+    let mut ofn: OpenFileNameW = std::mem::zeroed();
+    ofn.size = std::mem::size_of::<OpenFileNameW>() as u32;
+    ofn.owner = owner;
+    ofn.filter = filter.as_ptr();
+    ofn.file = file.as_mut_ptr();
+    ofn.max_file = file.len() as u32;
+    ofn.flags = OFN_HIDEREADONLY | OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST;
+    if GetOpenFileNameW(&mut ofn) == 0 {
+        return None;
+    }
+    let len = file.iter().position(|c| *c == 0)?;
+    Some(PathBuf::from(String::from_utf16_lossy(&file[..len])))
+}
+
 unsafe fn paint_waiting_screen(hdc: isize, cw: i32, ch: i32, state: &SharedUiState) {
     let s = tr(state.lang());
     let z = |v: i32| scale_dpi(v, state.dpi(), 96);
+    let action = state.idle_action();
+    let WaitingLayout { compact, pad, phone, card } = waiting_layout(cw, ch, state.dpi());
     let wait_bg = CreateSolidBrush(rgb(10, 12, 18));
     FillRect(hdc, &Rect { left: 0, top: 0, right: cw, bottom: ch }, wait_bg);
     DeleteObject(wait_bg);
     SetBkMode(hdc, TRANSPARENT);
 
-    let compact = cw < z(250) || ch < z(430);
     let font_face = to_wide("Segoe UI");
 
     let title_font = CreateFontW(
@@ -2915,35 +3123,33 @@ unsafe fn paint_waiting_screen(hdc: isize, cw: i32, ch: i32, state: &SharedUiSta
         font_face.as_ptr(),
     );
 
-    let pad = if compact { z(14) } else { z(24) };
     let center_x = cw / 2;
-    let top_y = (ch / 2 - if compact { z(115) } else { z(190) }).max(z(48));
-
-    let phone_w = if compact { z(42) } else { z(62) };
-    let phone_h = if compact { z(72) } else { z(108) };
-    let px0 = center_x - phone_w / 2;
-    let py0 = top_y;
     let phone_br = CreateSolidBrush(rgb(18, 25, 38));
     let phone_pen = CreatePen(PS_SOLID, z(2), rgb(56, 217, 185));
     let old_br = SelectObject(hdc, phone_br);
     let old_pen = SelectObject(hdc, phone_pen);
-    RoundRect(hdc, px0, py0, px0 + phone_w, py0 + phone_h, z(16), z(16));
+    RoundRect(hdc, phone.left, phone.top, phone.right, phone.bottom, z(16), z(16));
 
-    let isl_w = phone_w / 3;
+    let isl_w = (phone.right - phone.left) / 3;
     let isl_h = if compact { z(4) } else { z(6) };
     let isl_br = CreateSolidBrush(rgb(10, 12, 18));
     let isl_pen = CreatePen(PS_SOLID, 1, rgb(32, 42, 60));
     SelectObject(hdc, isl_br);
     SelectObject(hdc, isl_pen);
-    RoundRect(hdc, center_x - isl_w / 2, py0 + z(8), center_x + isl_w / 2, py0 + z(8) + isl_h, z(4), z(4));
+    let isl_y = phone.top + z(8);
+    RoundRect(hdc, center_x - isl_w / 2, isl_y, center_x + isl_w / 2, isl_y + isl_h, z(4), z(4));
 
-    let card_y = py0 + phone_h + if compact { z(54) } else { z(84) };
-    let card_h = if compact { z(34) } else { z(44) };
-    let card_br = CreateSolidBrush(rgb(18, 24, 34));
-    let card_pen = CreatePen(PS_SOLID, 1, rgb(42, 64, 78));
+    // Con algo que resolver, el recuadro es un botón
+    let (card_fill, card_edge, card_ink) = if action.is_some() {
+        (rgb(56, 217, 185), rgb(56, 217, 185), rgb(8, 24, 22))
+    } else {
+        (rgb(18, 24, 34), rgb(42, 64, 78), rgb(74, 232, 185))
+    };
+    let card_br = CreateSolidBrush(card_fill);
+    let card_pen = CreatePen(PS_SOLID, 1, card_edge);
     SelectObject(hdc, card_br);
     SelectObject(hdc, card_pen);
-    RoundRect(hdc, pad, card_y, cw - pad, card_y + card_h, z(12), z(12));
+    RoundRect(hdc, card.left, card.top, card.right, card.bottom, z(12), z(12));
 
     SelectObject(hdc, old_br);
     SelectObject(hdc, old_pen);
@@ -2958,9 +3164,9 @@ unsafe fn paint_waiting_screen(hdc: isize, cw: i32, ch: i32, state: &SharedUiSta
     SetTextColor(hdc, rgb(245, 248, 255));
     let mut r_title = Rect {
         left: pad,
-        top: py0 + phone_h + z(12),
+        top: phone.bottom + z(12),
         right: cw - pad,
-        bottom: py0 + phone_h + z(44),
+        bottom: phone.bottom + z(44),
     };
     let title_txt = to_wide("Umbral iPhone");
     DrawTextW(hdc, title_txt.as_ptr(), -1, &mut r_title, DT_CENTER | DT_SINGLELINE | DT_NOPREFIX);
@@ -2971,20 +3177,20 @@ unsafe fn paint_waiting_screen(hdc: isize, cw: i32, ch: i32, state: &SharedUiSta
     let status_w = to_wide(&status);
     let mut r_status = Rect {
         left: pad,
-        top: py0 + phone_h + if compact { z(34) } else { z(46) },
+        top: phone.bottom + if compact { z(34) } else { z(46) },
         right: cw - pad,
-        bottom: card_y - z(4),
+        bottom: card.top - z(4),
     };
     DrawTextW(hdc, status_w.as_ptr(), -1, &mut r_status, DT_CENTER | DT_WORDBREAK | DT_NOPREFIX);
 
     SelectObject(hdc, url_font);
-    SetTextColor(hdc, rgb(74, 232, 185));
-    let banner_w = to_wide(&state.display_banner());
+    SetTextColor(hdc, card_ink);
+    let banner_w = to_wide(&action.map_or_else(|| state.display_banner(), |a| a.label(s).to_string()));
     let mut r_url = Rect {
-        left: pad + z(8),
-        top: card_y,
-        right: cw - pad - z(8),
-        bottom: card_y + card_h,
+        left: card.left + z(8),
+        top: card.top,
+        right: card.right - z(8),
+        bottom: card.bottom,
     };
     DrawTextW(hdc, banner_w.as_ptr(), -1, &mut r_url, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
@@ -2994,7 +3200,7 @@ unsafe fn paint_waiting_screen(hdc: isize, cw: i32, ch: i32, state: &SharedUiSta
         let guide = to_wide(s.guide_body);
         let mut r_guide = Rect {
             left: pad,
-            top: card_y + card_h + z(18),
+            top: card.bottom + z(18),
             right: cw - pad,
             bottom: ch - z(14),
         };
@@ -3178,8 +3384,8 @@ mod tests {
     }
     #[link(name = "user32")]
     extern "system" {
-        fn ClientToScreen(hwnd: isize, lp_point: *mut Point) -> i32;
         fn GetLayeredWindowAttributes(hwnd: isize, key: *mut u32, alpha: *mut u8, flags: *mut u32) -> i32;
+        fn SendMessageW(hwnd: isize, msg: u32, w_param: usize, l_param: isize) -> isize;
     }
 
     const RED: u32 = 0x0000FF; // COLORREF: 0x00BBGGRR
@@ -3239,6 +3445,29 @@ mod tests {
             unsafe { GetWindowLongW(self.0, GWL_EXSTYLE) & WS_EX_TOPMOST != 0 }
         }
 
+        /// Colores de los primeros 12 px desde cada borde, a media altura y a medio ancho.
+        fn edges(&self) -> Vec<u32> {
+            let (_, _, w, h) = self.client();
+            unsafe {
+                let dc = GetDC(self.0);
+                let mut all = Vec::new();
+                for i in 0..12 {
+                    for (x, y) in [(i, h * 2 / 3), (w - 1 - i, h * 2 / 3), (w / 2, i), (w / 2, h - 1 - i)] {
+                        all.push(GetPixel(dc, x, y));
+                    }
+                }
+                ReleaseDC(self.0, dc);
+                all
+            }
+        }
+
+        /// Lo que Windows cree que hay bajo un punto del área cliente.
+        fn hit(&self, x: i32, y: i32) -> isize {
+            let (left, top, ..) = self.client();
+            let packed = ((top + y) << 16 | (left + x) & 0xFFFF) as isize;
+            unsafe { SendMessageW(self.0, WM_NCHITTEST, 0, packed) }
+        }
+
         /// Colores a 3 px de cada esquina del rectángulo (dentro del área cliente).
         fn corners(&self, (x, y, w, h): (i32, i32, i32, i32)) -> [u32; 4] {
             unsafe {
@@ -3291,6 +3520,37 @@ mod tests {
             let (_, _, w, h) = win.client();
             w as f64 / h as f64
         };
+
+        // El marco gris clásico de Windows no debe pintarse encima de la app en ningún momento
+        const BACKGROUND: u32 = 0x120C0A;
+        eventually("pantalla de espera", || win.edges(), |e| e.iter().all(|c| *c == BACKGROUND));
+        for (what, msg, w_param) in [
+            ("al desactivarse", WM_NCACTIVATE, 0),
+            ("al activarse", WM_NCACTIVATE, 1),
+            ("al redibujar el marco", WM_NCPAINT, 1),
+        ] {
+            unsafe { SendMessageW(hwnd, msg, w_param, 0) };
+            let edges = win.edges();
+            assert!(edges.iter().all(|c| *c == BACKGROUND), "marco {}: {:06X?}", what, edges);
+        }
+
+        // Un problema con solución convierte el recuadro en botón; resuelto, vuelve a mover la ventana
+        let (_, _, w, h) = win.client();
+        let card = waiting_layout(w, h, ui.dpi()).card;
+        let (x, y) = ((card.left + card.right) / 2, card.bottom - 3);
+        let pixel = || unsafe {
+            let dc = GetDC(hwnd);
+            let c = GetPixel(dc, x, y);
+            ReleaseDC(hwnd, dc);
+            c
+        };
+        assert_eq!(win.hit(x, y), HTCAPTION);
+        ui.report_issue(Issue::Firewall);
+        eventually("botón", pixel, |c| *c == rgb(56, 217, 185));
+        assert_eq!((win.hit(x, y), win.hit(x, card.bottom + 20)), (HTCLIENT, HTCAPTION));
+        ui.resolve_issue(&Issue::Firewall);
+        eventually("recuadro normal", pixel, |c| *c == rgb(18, 24, 34));
+        assert_eq!(win.hit(x, y), HTCAPTION);
 
         // Vertical: la ventana toma la proporción del video y lo muestra de borde a borde
         ui.push_frame(quadrants(100, 200));
@@ -3371,7 +3631,11 @@ mod tests {
         ui.show_idle(); // al desconectarse
         assert_eq!(status(), es.no_fairplay);
 
-        *ui.issue.lock().unwrap() = None;
+        ui.resolve_issue(&Issue::NoFfmpeg);
+        assert_eq!(ui.idle_action(), Some(IdleAction::ChooseFairplay));
+        ui.resolve_issue(&Issue::NoFairplay);
+        ui.clear_session_issue();
+        assert_eq!((status(), ui.idle_action()), (es.waiting_status.to_string(), None));
         ui.show_progress(Progress::Receiving);
         assert_eq!(status(), es.st_receiving);
         ui.show_fairplay_failure("fp_setup() = -3".into());
