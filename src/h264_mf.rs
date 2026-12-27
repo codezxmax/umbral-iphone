@@ -3,6 +3,7 @@
 
 use std::ffi::c_void;
 use std::ptr::null_mut;
+use std::time::{Duration, Instant};
 
 pub struct DecodedFrame {
     pub width: u32,
@@ -377,6 +378,8 @@ pub struct H264Decoder {
     pixel_format: PixelFormat,
     com_inited: bool,
     mf_started: bool,
+    /// Memoria de cuadros ya mostrados, lista para reutilizar (cada cuadro ocupa ~8 MB).
+    spare: Vec<Vec<u8>>,
 }
 
 // COM se inicializa en modo COINIT_MULTITHREADED (MTA), por lo que el MFT puede usarse bajo Mutex entre hilos.
@@ -393,7 +396,7 @@ impl H264Decoder {
                 if com_inited {
                     CoUninitialize();
                 }
-                return Err(format!("MFStartup falló: 0x{:08X}", hr_mf as u32));
+                return Err(format!("MFStartup 0x{:08X}", hr_mf as u32));
             }
 
             let mut mft: *mut c_void = null_mut();
@@ -410,7 +413,7 @@ impl H264Decoder {
                     CoUninitialize();
                 }
                 return Err(format!(
-                    "No se pudo crear CMSH264DecoderMFT: 0x{:08X}",
+                    "CMSH264DecoderMFT 0x{:08X}",
                     hr as u32
                 ));
             }
@@ -431,7 +434,7 @@ impl H264Decoder {
                 if com_inited {
                     CoUninitialize();
                 }
-                return Err(format!("MFCreateMediaType falló: 0x{:08X}", hr as u32));
+                return Err(format!("MFCreateMediaType 0x{:08X}", hr as u32));
             }
             let _ = attrs_set_guid(in_type, &MF_MT_MAJOR_TYPE, &MF_MEDIA_TYPE_VIDEO);
             let _ = attrs_set_guid(in_type, &MF_MT_SUBTYPE, &MF_VIDEO_FORMAT_H264);
@@ -444,7 +447,7 @@ impl H264Decoder {
                 if com_inited {
                     CoUninitialize();
                 }
-                return Err(format!("SetInputType(H264) falló: 0x{:08X}", hr as u32));
+                return Err(format!("SetInputType(H264) 0x{:08X}", hr as u32));
             }
 
             let mut dec = Self {
@@ -457,6 +460,7 @@ impl H264Decoder {
                 pixel_format: PixelFormat::Nv12,
                 com_inited,
                 mf_started: true,
+                spare: Vec::new(),
             };
 
             dec.configure_output_type()?;
@@ -481,7 +485,7 @@ impl H264Decoder {
                 let mut out_type: *mut c_void = null_mut();
                 let hr = mft_get_output_available_type(self.mft, 0, idx, &mut out_type);
                 if hr < 0 || out_type.is_null() {
-                    return Err("El decodificador H.264 no expuso formato NV12 ni IYUV".into());
+                    return Err("CMSH264DecoderMFT: NV12 / IYUV".into());
                 }
 
                 let mut subtype = Guid {
@@ -552,11 +556,22 @@ impl H264Decoder {
         }
     }
 
+    /// Devuelve la memoria de un cuadro que ya no se usa.
+    pub fn recycle(&mut self, buf: Vec<u8>) {
+        if self.spare.len() < 2 {
+            self.spare.push(buf);
+        }
+    }
+
     /// Alimenta un paquete H.264 Annex-B y devuelve los frames BGRA decodificados.
+    ///
+    /// Todo paquete se decodifica (los siguientes dependen de él), pero si `is_stale` indica que ya
+    /// hay uno más nuevo esperando, se omite la conversión a BGRA para recuperar el atraso.
     pub fn decode(
         &mut self,
         annex_b: &[u8],
         timestamp_ms: u32,
+        is_stale: &dyn Fn() -> bool,
     ) -> Result<Vec<DecodedFrame>, String> {
         if annex_b.is_empty() {
             return Ok(Vec::new());
@@ -569,7 +584,10 @@ impl H264Decoder {
             let mut hr = mft_process_input(self.mft, 0, sample, 0);
 
             if hr == MF_E_NOTACCEPTING {
-                self.drain_output(&mut frames)?;
+                if let Err(e) = self.drain_output(&mut frames, is_stale) {
+                    com_release(sample);
+                    return Err(e);
+                }
                 hr = mft_process_input(self.mft, 0, sample, 0);
             }
             com_release(sample);
@@ -578,14 +596,26 @@ impl H264Decoder {
                 return Err(format!("ProcessInput falló: 0x{:08X}", hr as u32));
             }
 
-            self.drain_output(&mut frames)?;
+            self.drain_output(&mut frames, is_stale)?;
         }
 
         Ok(frames)
     }
 
-    unsafe fn drain_output(&mut self, frames: &mut Vec<DecodedFrame>) -> Result<(), String> {
-        for _ in 0..8 {
+    unsafe fn drain_output(
+        &mut self,
+        frames: &mut Vec<DecodedFrame>,
+        is_stale: &dyn Fn() -> bool,
+    ) -> Result<(), String> {
+        // Tras un cambio de formato (conexión nueva o giro del iPhone) el decodificador puede
+        // contestar por un instante que le faltan datos aunque ya tenga la imagen. Sin reintentar,
+        // esa primera imagen no se vería hasta que el iPhone mandara otra: con la pantalla quieta,
+        // quedaba la anterior.
+        const FORMAT_CHANGE_GRACE: Duration = Duration::from_millis(40);
+        let mut pending_since: Option<Instant> = None;
+
+        let mut rounds = 0;
+        while rounds < 8 {
             let mut stream_info = MftOutputStreamInfo {
                 dw_flags: 0,
                 cb_size: 0,
@@ -628,12 +658,18 @@ impl H264Decoder {
                     com_release(out_data.p_sample);
                 }
                 self.configure_output_type()?;
+                pending_since = Some(Instant::now());
+                rounds += 1;
                 continue;
             }
 
             if hr == MF_E_TRANSFORM_NEED_MORE_INPUT {
                 if !out_data.p_sample.is_null() {
                     com_release(out_data.p_sample);
+                }
+                if pending_since.is_some_and(|t| t.elapsed() < FORMAT_CHANGE_GRACE) {
+                    std::thread::sleep(Duration::from_micros(200));
+                    continue;
                 }
                 break;
             }
@@ -645,9 +681,13 @@ impl H264Decoder {
                 return Err(format!("ProcessOutput falló: 0x{:08X}", hr as u32));
             }
 
+            pending_since = None;
+            rounds += 1;
             if !out_data.p_sample.is_null() {
-                if let Some(frame) = self.extract_bgra_frame(out_data.p_sample) {
-                    frames.push(frame);
+                if !is_stale() {
+                    if let Some(frame) = self.extract_bgra_frame(out_data.p_sample) {
+                        frames.push(frame);
+                    }
                 }
                 com_release(out_data.p_sample);
             }
@@ -656,7 +696,7 @@ impl H264Decoder {
         Ok(())
     }
 
-    unsafe fn extract_bgra_frame(&self, sample: *mut c_void) -> Option<DecodedFrame> {
+    unsafe fn extract_bgra_frame(&mut self, sample: *mut c_void) -> Option<DecodedFrame> {
         if self.display_width == 0 || self.display_height == 0 || self.coded_height == 0 {
             return None;
         }
@@ -681,7 +721,11 @@ impl H264Decoder {
         let coded_h = self.coded_height as usize;
 
         let bgra = match self.pixel_format {
-            PixelFormat::Nv12 => nv12_to_bgra(slice, w, h, stride, coded_h),
+            PixelFormat::Nv12 => {
+                let mut out = self.spare.pop().unwrap_or_default();
+                out.resize(w * h * 4, 0);
+                nv12_to_bgra(slice, w, h, stride, coded_h, &mut out).then_some(out)
+            }
             PixelFormat::Iyuv => iyuv_to_bgra(slice, w, h, stride, coded_h),
         };
 
@@ -782,68 +826,107 @@ fn clamp_u8(v: i32) -> u8 {
     }
 }
 
-/// Conversión rápida en enteros de NV12 (BT.709 / video HD) a BGRA32 (2 píxeles por iteración).
+/// Conversión en enteros de NV12 (BT.709 / video HD) a BGRA32. `out` debe medir `width * height * 4`.
+/// Devuelve `false` si `src` no contiene el cuadro completo.
 fn nv12_to_bgra(
     src: &[u8],
     width: usize,
     height: usize,
     stride: usize,
     coded_height: usize,
-) -> Option<Vec<u8>> {
+    out: &mut [u8],
+) -> bool {
     let uv_offset = stride * coded_height;
-    let needed = uv_offset + stride * ((height + 1) / 2);
-    if src.len() < needed {
-        return None;
+    let needed = uv_offset + stride * height.div_ceil(2);
+    if src.len() < needed || out.len() != width * height * 4 || width == 0 {
+        return false;
     }
 
-    let mut out = vec![0u8; width * height * 4];
-    let pairs = width / 2;
-
-    for y in 0..height {
+    for (y, dst_row) in out.chunks_exact_mut(width * 4).enumerate() {
         let y_row = &src[y * stride..y * stride + width];
         let uv_row_start = uv_offset + (y >> 1) * stride;
         let uv_row = &src[uv_row_start..uv_row_start + stride];
-        let dst_row = &mut out[y * width * 4..(y + 1) * width * 4];
+        #[cfg(target_arch = "x86_64")]
+        let done = nv12_row_sse2(y_row, uv_row, dst_row);
+        #[cfg(not(target_arch = "x86_64"))]
+        let done = 0;
+        nv12_row_scalar(y_row, uv_row, dst_row, done);
+    }
+    true
+}
 
-        for p in 0..pairs {
-            let x = p * 2;
-            let u = uv_row[x] as i32 - 128;
-            let v = uv_row[x + 1] as i32 - 128;
+/// Versión de referencia, píxel a píxel, desde la columna `from` (siempre par).
+fn nv12_row_scalar(y_row: &[u8], uv_row: &[u8], dst_row: &mut [u8], from: usize) {
+    for x in from..y_row.len() {
+        let uv_idx = (x & !1).min(uv_row.len().saturating_sub(2));
+        let u = uv_row[uv_idx] as i32 - 128;
+        let v = uv_row[uv_idx + 1] as i32 - 128;
+        let c = (y_row[x] as i32 - 16).max(0) * 298;
+        let o = x * 4;
+        dst_row[o] = clamp_u8((c + 541 * u + 128) >> 8);
+        dst_row[o + 1] = clamp_u8((c - 55 * u - 136 * v + 128) >> 8);
+        dst_row[o + 2] = clamp_u8((c + 459 * v + 128) >> 8);
+        dst_row[o + 3] = 255;
+    }
+}
 
-            let r_off = 459 * v + 128;
-            let g_off = -55 * u - 136 * v + 128;
-            let b_off = 541 * u + 128;
+/// Mismo cálculo, 8 píxeles por vuelta, con SSE2 (presente en todo Windows x64).
+/// Devuelve cuántas columnas convirtió. El resultado es idéntico bit a bit a `nv12_row_scalar`.
+#[cfg(target_arch = "x86_64")]
+fn nv12_row_sse2(y_row: &[u8], uv_row: &[u8], dst_row: &mut [u8]) -> usize {
+    use std::arch::x86_64::*;
+    let blocks = (y_row.len() / 8).min(uv_row.len() / 8).min(dst_row.len() / 32);
+    // SAFETY: SSE2 es parte de x86_64, y `blocks` garantiza 8 bytes de Y, 8 de UV y 32 de destino
+    // por vuelta. Todas las cargas y escrituras son sin alineación.
+    unsafe {
+        let zero = _mm_setzero_si128();
+        let k16 = _mm_set1_epi16(16);
+        let k128 = _mm_set1_epi16(128);
+        let round = _mm_set1_epi32(128);
+        let alpha = _mm_set1_epi16(255);
+        // Coeficientes por pares (Y, croma) para _mm_madd_epi16: a*ca + b*cb en 32 bits exactos
+        let k_yu_b = _mm_set1_epi32((541 << 16) | 298);
+        let k_yv_r = _mm_set1_epi32((459 << 16) | 298);
+        let k_yu_g = _mm_set1_epi32(((-55i32) << 16) | 298);
+        let k_v_g = _mm_set1_epi32((-136i32) & 0xFFFF);
 
-            let c0 = (y_row[x] as i32 - 16).max(0) * 298;
-            let o0 = x * 4;
-            dst_row[o0] = clamp_u8((c0 + b_off) >> 8);
-            dst_row[o0 + 1] = clamp_u8((c0 + g_off) >> 8);
-            dst_row[o0 + 2] = clamp_u8((c0 + r_off) >> 8);
-            dst_row[o0 + 3] = 255;
+        for b in 0..blocks {
+            let y8 = _mm_loadl_epi64(y_row.as_ptr().add(b * 8) as *const __m128i);
+            let uv8 = _mm_loadl_epi64(uv_row.as_ptr().add(b * 8) as *const __m128i);
+            // max(Y - 16, 0): la resta saturada sin signo ya hace el recorte
+            let y = _mm_subs_epu16(_mm_unpacklo_epi8(y8, zero), k16);
+            let uv = _mm_sub_epi16(_mm_unpacklo_epi8(uv8, zero), k128);
+            // u0 u0 u1 u1 u2 u2 u3 u3 / v0 v0 v1 v1 ...
+            let u = _mm_shufflehi_epi16(_mm_shufflelo_epi16(uv, 0b10_10_00_00), 0b10_10_00_00);
+            let v = _mm_shufflehi_epi16(_mm_shufflelo_epi16(uv, 0b11_11_01_01), 0b11_11_01_01);
 
-            let c1 = (y_row[x + 1] as i32 - 16).max(0) * 298;
-            let o1 = o0 + 4;
-            dst_row[o1] = clamp_u8((c1 + b_off) >> 8);
-            dst_row[o1 + 1] = clamp_u8((c1 + g_off) >> 8);
-            dst_row[o1 + 2] = clamp_u8((c1 + r_off) >> 8);
-            dst_row[o1 + 3] = 255;
-        }
+            let scale = |a: __m128i| _mm_srai_epi32(_mm_add_epi32(a, round), 8);
+            let (yu_lo, yu_hi) = (_mm_unpacklo_epi16(y, u), _mm_unpackhi_epi16(y, u));
+            let (yv_lo, yv_hi) = (_mm_unpacklo_epi16(y, v), _mm_unpackhi_epi16(y, v));
+            let (v_lo, v_hi) = (_mm_unpacklo_epi16(v, zero), _mm_unpackhi_epi16(v, zero));
 
-        if width & 1 == 1 {
-            let x = width - 1;
-            let uv_idx = (x & !1).min(stride.saturating_sub(2));
-            let u = uv_row[uv_idx] as i32 - 128;
-            let v = uv_row[uv_idx + 1] as i32 - 128;
-            let c = (y_row[x] as i32 - 16).max(0) * 298;
-            let o = x * 4;
-            dst_row[o] = clamp_u8((c + 541 * u + 128) >> 8);
-            dst_row[o + 1] = clamp_u8((c - 55 * u - 136 * v + 128) >> 8);
-            dst_row[o + 2] = clamp_u8((c + 459 * v + 128) >> 8);
-            dst_row[o + 3] = 255;
+            let blue = _mm_packs_epi32(
+                scale(_mm_madd_epi16(yu_lo, k_yu_b)),
+                scale(_mm_madd_epi16(yu_hi, k_yu_b)),
+            );
+            let red = _mm_packs_epi32(
+                scale(_mm_madd_epi16(yv_lo, k_yv_r)),
+                scale(_mm_madd_epi16(yv_hi, k_yv_r)),
+            );
+            let green = _mm_packs_epi32(
+                scale(_mm_add_epi32(_mm_madd_epi16(yu_lo, k_yu_g), _mm_madd_epi16(v_lo, k_v_g))),
+                scale(_mm_add_epi32(_mm_madd_epi16(yu_hi, k_yu_g), _mm_madd_epi16(v_hi, k_v_g))),
+            );
+
+            // Recorte a 0..255 y entrelazado B G R A
+            let bg = _mm_unpacklo_epi8(_mm_packus_epi16(blue, zero), _mm_packus_epi16(green, zero));
+            let ra = _mm_unpacklo_epi8(_mm_packus_epi16(red, zero), _mm_packus_epi16(alpha, zero));
+            let dst = dst_row.as_mut_ptr().add(b * 32) as *mut __m128i;
+            _mm_storeu_si128(dst, _mm_unpacklo_epi16(bg, ra));
+            _mm_storeu_si128(dst.add(1), _mm_unpackhi_epi16(bg, ra));
         }
     }
-
-    Some(out)
+    blocks * 8
 }
 
 /// Conversión de respaldo IYUV (YUV420 planar) a BGRA32.
@@ -898,10 +981,252 @@ mod tests {
 
     #[test]
     fn can_initialize_windows_h264_decoder_mft() {
-        if std::env::var("CI").is_ok() {
-            return;
-        }
         let mut decoder = H264Decoder::new().expect("H264Decoder::new debe inicializarse en Windows");
         decoder.flush();
+    }
+
+    /// Separa un archivo Annex-B en paquetes como los que arma el receptor: un cuadro cada uno,
+    /// precedido de sus cabeceras (SPS/PPS) si las trae.
+    fn access_units(stream: &[u8]) -> Vec<Vec<u8>> {
+        let starts: Vec<usize> = (0..stream.len() - 3).filter(|&i| stream[i..i + 3] == [0, 0, 1]).collect();
+        let (mut units, mut unit) = (Vec::new(), Vec::new());
+        for (k, &start) in starts.iter().enumerate() {
+            let end = starts.get(k + 1).copied().unwrap_or(stream.len());
+            let nal = &stream[start + 3..end];
+            let len = nal.iter().rposition(|&b| b != 0).map_or(0, |p| p + 1);
+            unit.extend_from_slice(&[0, 0, 0, 1]);
+            unit.extend_from_slice(&nal[..len]);
+            if matches!(nal[0] & 0x1F, 1 | 5) {
+                units.push(std::mem::take(&mut unit));
+            }
+        }
+        units
+    }
+
+    // Clip de 130x98 (obliga a recortar el relleno de 16 píxeles del códec) con cuatro cuadrantes
+    // de color que cambian en cada cuadro. Solo el primero es completo; el resto depende de él.
+    const CLIP: &[u8] = include_bytes!("testdata/quadrants.h264");
+    const RED: [u8; 3] = [0, 0, 255]; // orden BGR
+    const GREEN: [u8; 3] = [0, 255, 0];
+    const BLUE: [u8; 3] = [255, 0, 0];
+    const WHITE: [u8; 3] = [255, 255, 255];
+    const BLACK: [u8; 3] = [0, 0, 0];
+    const CLIP_COLORS: [[[u8; 3]; 4]; 4] = [
+        [RED, GREEN, BLUE, WHITE],
+        [WHITE, RED, GREEN, BLUE],
+        [BLUE, WHITE, RED, GREEN],
+        [GREEN, BLUE, WHITE, BLACK],
+    ];
+
+    /// Comprueba el color en el centro de cada cuarto del cuadro.
+    fn assert_quadrants(frame: &DecodedFrame, (w, h): (usize, usize), want: &[[u8; 3]; 4]) {
+        assert_eq!((frame.width as usize, frame.height as usize), (w, h));
+        assert_eq!(frame.bgra.len(), w * h * 4);
+        let (x1, x2, y1, y2) = (w / 4, w * 3 / 4, h / 4, h * 3 / 4);
+        for ((x, y), color) in [(x1, y1), (x2, y1), (x1, y2), (x2, y2)].into_iter().zip(want) {
+            let px = &frame.bgra[(y * w + x) * 4..][..3];
+            let off = px.iter().zip(color).any(|(a, b)| a.abs_diff(*b) > 8);
+            assert!(!off, "píxel ({},{}): {:?} en vez de {:?}", x, y, px, color);
+        }
+    }
+
+    #[test]
+    fn windows_h264_decoder_shows_the_right_pixels() {
+        let mut dec = H264Decoder::new().expect("H264Decoder::new debe inicializarse en Windows");
+        let units = access_units(CLIP);
+        assert_eq!(units.len(), 4);
+        for (i, unit) in units.iter().enumerate() {
+            let frames = dec.decode(unit, i as u32 * 16, &|| false).unwrap();
+            // Un cuadro por paquete: si el decodificador retuviera alguno, sería retraso añadido
+            assert_eq!(frames.len(), 1, "cuadro {}", i);
+            assert_quadrants(&frames[0], (130, 98), &CLIP_COLORS[i]);
+            dec.recycle(frames.into_iter().next().unwrap().bgra);
+        }
+    }
+
+    #[test]
+    fn skipping_stale_frames_does_not_break_the_next_ones() {
+        let mut dec = H264Decoder::new().expect("H264Decoder::new debe inicializarse en Windows");
+        let units = access_units(CLIP);
+        assert_eq!(dec.decode(&units[0], 0, &|| false).unwrap().len(), 1);
+        // Atrasados: se decodifican, porque el siguiente depende de ellos, pero no se muestran
+        assert!(dec.decode(&units[1], 16, &|| true).unwrap().is_empty());
+        assert!(dec.decode(&units[2], 32, &|| true).unwrap().is_empty());
+        let frames = dec.decode(&units[3], 48, &|| false).unwrap();
+        assert_eq!(frames.len(), 1);
+        assert_quadrants(&frames[0], (130, 98), &CLIP_COLORS[3]);
+    }
+
+    #[test]
+    fn turning_the_iphone_changes_the_format_mid_session() {
+        let mut dec = H264Decoder::new().expect("H264Decoder::new debe inicializarse en Windows");
+        let upright = &access_units(CLIP)[0];
+        let turned = &access_units(include_bytes!("testdata/quadrants_turned.h264"))[0];
+        for _ in 0..3 {
+            let frames = dec.decode(upright, 0, &|| false).unwrap();
+            assert_eq!(frames.len(), 1);
+            assert_quadrants(&frames[0], (130, 98), &CLIP_COLORS[0]);
+            dec.flush();
+            let frames = dec.decode(turned, 16, &|| false).unwrap();
+            assert_eq!(frames.len(), 1);
+            assert_quadrants(&frames[0], (98, 130), &[BLUE, RED, WHITE, GREEN]);
+            dec.flush();
+        }
+    }
+
+    /// Decodificador falso con la misma interfaz COM que el de Windows (`IMFTransform`), que
+    /// contesta a cada `ProcessOutput` lo que diga su guion. Entrega cuadros grises de 64x64.
+    #[repr(C)]
+    struct FakeMft {
+        vtable: *const [*const c_void; 26],
+        script: std::cell::RefCell<std::collections::VecDeque<HResult>>,
+        /// Respuesta cuando se acaba el guion.
+        otherwise: HResult,
+    }
+
+    mod fake {
+        use super::*;
+
+        pub extern "system" fn release(_this: *mut c_void) -> u32 {
+            0
+        }
+        pub extern "system" fn output_stream_info(_this: *mut c_void, _id: u32, info: *mut MftOutputStreamInfo) -> HResult {
+            unsafe { *info = MftOutputStreamInfo { dw_flags: 0, cb_size: 64 * 96, cb_alignment: 0 } };
+            S_OK
+        }
+        pub extern "system" fn output_available_type(_this: *mut c_void, _id: u32, index: u32, out: *mut *mut c_void) -> HResult {
+            const MF_E_NO_MORE_TYPES: HResult = 0xC00D_36B9_u32 as i32;
+            if index > 0 {
+                return MF_E_NO_MORE_TYPES;
+            }
+            unsafe {
+                MFCreateMediaType(out);
+                attrs_set_guid(*out, &MF_MT_MAJOR_TYPE, &MF_MEDIA_TYPE_VIDEO);
+                attrs_set_guid(*out, &MF_MT_SUBTYPE, &MF_VIDEO_FORMAT_NV12);
+                let set_u64: extern "system" fn(*mut c_void, *const Guid, u64) -> HResult =
+                    std::mem::transmute(vtable_entry(*out, 22));
+                set_u64(*out, &MF_MT_FRAME_SIZE, (64 << 32) | 64)
+            }
+        }
+        pub extern "system" fn set_output_type(_this: *mut c_void, _id: u32, _t: *mut c_void, _flags: u32) -> HResult {
+            S_OK
+        }
+        pub extern "system" fn process_input(_this: *mut c_void, _id: u32, _sample: *mut c_void, _flags: u32) -> HResult {
+            S_OK
+        }
+        pub extern "system" fn process_output(
+            this: *mut c_void,
+            _flags: u32,
+            _count: u32,
+            buffers: *mut MftOutputDataBuffer,
+            _status: *mut u32,
+        ) -> HResult {
+            let mft = unsafe { &*(this as *const FakeMft) };
+            let answer = mft.script.borrow_mut().pop_front().unwrap_or(mft.otherwise);
+            if answer == S_OK {
+                unsafe {
+                    let (mut buf, mut ptr, mut max, mut len) = (null_mut(), null_mut(), 0, 0);
+                    sample_convert_to_contiguous_buffer((*buffers).p_sample, &mut buf);
+                    buffer_lock(buf, &mut ptr, &mut max, &mut len);
+                    std::ptr::write_bytes(ptr, 128, 64 * 96);
+                    buffer_unlock(buf);
+                    buffer_set_current_length(buf, 64 * 96);
+                    com_release(buf);
+                }
+            }
+            answer
+        }
+    }
+
+    /// Decodifica un paquete con un decodificador que sigue `script` y devuelve cuántas imágenes dio.
+    fn decode_with(script: &[HResult], otherwise: HResult) -> usize {
+        let mut vtable = [std::ptr::null::<c_void>(); 26];
+        vtable[2] = fake::release as *const c_void;
+        vtable[7] = fake::output_stream_info as *const c_void;
+        vtable[14] = fake::output_available_type as *const c_void;
+        vtable[16] = fake::set_output_type as *const c_void;
+        vtable[24] = fake::process_input as *const c_void;
+        vtable[25] = fake::process_output as *const c_void;
+        let mut mft = FakeMft {
+            vtable: &vtable,
+            script: std::cell::RefCell::new(script.iter().copied().collect()),
+            otherwise,
+        };
+        unsafe {
+            CoInitializeEx(null_mut(), COINIT_MULTITHREADED);
+            assert!(MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET) >= 0);
+        }
+        let mut dec = H264Decoder {
+            mft: (&mut mft as *mut FakeMft) as *mut c_void,
+            coded_width: 0,
+            coded_height: 0,
+            display_width: 0,
+            display_height: 0,
+            stride: 0,
+            pixel_format: PixelFormat::Nv12,
+            com_inited: true,
+            mf_started: true,
+            spare: Vec::new(),
+        };
+        dec.configure_output_type().unwrap(); // como hace `new`
+        let frames = dec.decode(&[0, 0, 0, 1, 0x65], 0, &|| false).unwrap();
+        assert!(frames.iter().all(|f| (f.width, f.height) == (64, 64) && f.bgra[0] == 130));
+        frames.len()
+    }
+
+    #[test]
+    fn first_image_after_a_format_change_is_not_held_back() {
+        const CHANGE: HResult = MF_E_TRANSFORM_STREAM_CHANGE;
+        const NEED: HResult = MF_E_TRANSFORM_NEED_MORE_INPUT;
+        // Lo normal: cambio de formato e imagen
+        assert_eq!(decode_with(&[CHANGE, S_OK], NEED), 1);
+        // Medido en Windows con la CPU ocupada: "faltan datos" y, un instante después, la imagen
+        assert_eq!(decode_with(&[CHANGE, NEED, S_OK], NEED), 1);
+        assert_eq!(decode_with(&[CHANGE, NEED, NEED, NEED, NEED, NEED, NEED, NEED, NEED, NEED, S_OK], NEED), 1);
+        // Sin cambio de formato la respuesta es definitiva: esperar solo sumaría retraso
+        assert_eq!(decode_with(&[NEED, S_OK], NEED), 0);
+        assert_eq!(decode_with(&[S_OK, NEED, S_OK], NEED), 1);
+        assert_eq!(decode_with(&[CHANGE, S_OK, NEED, S_OK], NEED), 1);
+        // Si nunca llega, se rinde pronto
+        let start = Instant::now();
+        assert_eq!(decode_with(&[CHANGE], NEED), 0);
+        assert!(start.elapsed() < Duration::from_secs(1), "{:?}", start.elapsed());
+    }
+
+    #[test]
+    fn fast_nv12_conversion_matches_reference_exactly() {
+        // Todas las combinaciones de Y con una rejilla fina de U/V, incluidos los extremos
+        let width = 256usize;
+        let y_row: Vec<u8> = (0..=255).collect();
+        for u in (0..=255u16).step_by(5) {
+            for v in (0..=255u16).step_by(5) {
+                let uv_row: Vec<u8> = (0..width / 2).flat_map(|_| [u as u8, v as u8]).collect();
+                let (mut fast, mut slow) = (vec![0u8; width * 4], vec![0u8; width * 4]);
+                assert!(nv12_to_bgra(&[&y_row[..], &uv_row[..]].concat(), width, 1, width, 1, &mut fast));
+                nv12_row_scalar(&y_row, &uv_row, &mut slow, 0);
+                assert_eq!(fast, slow, "u={} v={}", u, v);
+            }
+        }
+    }
+
+    #[test]
+    fn nv12_handles_odd_sizes_and_padding() {
+        let mut seed = 12345u32;
+        let mut rnd = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 24) as u8
+        };
+        for (w, h, stride, coded_h) in [(1, 1, 16, 16), (7, 5, 16, 16), (33, 9, 48, 16), (998, 6, 1008, 8)] {
+            let src: Vec<u8> = (0..stride * coded_h * 3 / 2).map(|_| rnd()).collect();
+            let mut out = vec![0u8; w * h * 4];
+            assert!(nv12_to_bgra(&src, w, h, stride, coded_h, &mut out));
+            for y in 0..h {
+                let mut row = vec![0u8; w * 4];
+                let uv = stride * coded_h + (y / 2) * stride;
+                nv12_row_scalar(&src[y * stride..][..w], &src[uv..][..stride], &mut row, 0);
+                assert_eq!(&out[y * w * 4..][..w * 4], &row[..], "{}x{} fila {}", w, h, y);
+            }
+            assert!(!nv12_to_bgra(&src[..stride], w, h, stride, coded_h, &mut out));
+        }
     }
 }

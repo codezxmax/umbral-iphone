@@ -4,10 +4,12 @@
 //! - Reproducción de baja latencia vía Win32 `winmm.dll` (`waveOutOpen` / `waveOutWrite`)
 
 use crate::crypto::Aes128Cbc;
-use std::collections::VecDeque;
+use crate::net::{self, Activity};
+use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
-use std::io::{self, Read, Write};
-use std::net::UdpSocket;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, UdpSocket};
+use std::os::windows::io::AsRawSocket;
 use std::os::windows::process::CommandExt;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::ptr::null_mut;
@@ -72,7 +74,12 @@ struct QueuedWaveChunk {
 pub struct WinMmPlayer {
     hwo: isize,
     in_flight: VecDeque<QueuedWaveChunk>,
+    queued_bytes: usize,
 }
+
+/// Techo de cola en WinMM: 11 bloques de 3840 bytes (~240 ms a 44.1 kHz estéreo 16-bit).
+/// Se mide en bytes para que valga igual con bloques cortos (ALAC/PCM: ~8 ms por paquete).
+const MAX_QUEUED_BYTES: usize = 11 * PCM_BLOCK_BYTES;
 
 impl WinMmPlayer {
     pub fn new(sample_rate: u32, channels: u16, bits_per_sample: u16) -> Result<Self, String> {
@@ -94,7 +101,22 @@ impl WinMmPlayer {
         Ok(Self {
             hwo,
             in_flight: VecDeque::with_capacity(32),
+            queued_bytes: 0,
         })
+    }
+
+    /// Bloques entregados a Windows que aún no terminan de sonar.
+    pub fn blocks_in_flight(&mut self) -> usize {
+        self.reclaim_done();
+        self.in_flight.len()
+    }
+
+    /// Corta en seco lo que quede en cola (al recibir `FLUSH`).
+    pub fn reset(&mut self) {
+        unsafe {
+            waveOutReset(self.hwo);
+        }
+        self.reclaim_done();
     }
 
     pub fn write_pcm(&mut self, mut pcm_le_s16: Vec<u8>, gain: f32) {
@@ -115,8 +137,8 @@ impl WinMmPlayer {
             }
         }
 
-        // Techo de cola (~215 ms máximo) para evitar cortes ante micro-saltos Wi-Fi sin acumular atraso
-        if self.in_flight.len() > 10 {
+        // Red de seguridad ante ráfagas: el atraso normal lo corrige antes `AudioPacer`
+        if self.queued_bytes >= MAX_QUEUED_BYTES {
             return;
         }
 
@@ -136,6 +158,7 @@ impl WinMmPlayer {
             let hdr_size = std::mem::size_of::<WaveHdr>() as u32;
             if waveOutPrepareHeader(self.hwo, hdr.as_mut(), hdr_size) == 0 {
                 if waveOutWrite(self.hwo, hdr.as_mut(), hdr_size) == 0 {
+                    self.queued_bytes += data.len();
                     self.in_flight.push_back(QueuedWaveChunk { hdr, _data: data });
                 } else {
                     waveOutUnprepareHeader(self.hwo, hdr.as_mut(), hdr_size);
@@ -149,6 +172,7 @@ impl WinMmPlayer {
         while let Some(front) = self.in_flight.front() {
             if (front.hdr.dw_flags & WHDR_DONE) != 0 {
                 if let Some(mut done) = self.in_flight.pop_front() {
+                    self.queued_bytes = self.queued_bytes.saturating_sub(done._data.len());
                     unsafe {
                         waveOutUnprepareHeader(self.hwo, done.hdr.as_mut(), hdr_size);
                     }
@@ -210,12 +234,12 @@ const CLSID_CMS_AAC_DEC_MFT: Guid = Guid {
     data4: [0x88, 0x76, 0xDD, 0x77, 0x27, 0x3A, 0x89, 0x99],
 };
 
-// CLSID_CMSALACDecoderMFT = {926D1956-637C-435B-B1AC-0B3C504493C1}
+// CLSID_CMSALACDecMFT = {C0CD7D12-31FC-4BBC-B363-7322EE3E1879}
 const CLSID_CMS_ALAC_DEC_MFT: Guid = Guid {
-    data1: 0x926D1956,
-    data2: 0x637C,
-    data3: 0x435B,
-    data4: [0xB1, 0xAC, 0x0B, 0x3C, 0x50, 0x44, 0x93, 0xC1],
+    data1: 0xC0CD7D12,
+    data2: 0x31FC,
+    data3: 0x4BBC,
+    data4: [0xB3, 0x63, 0x73, 0x22, 0xEE, 0x3E, 0x18, 0x79],
 };
 
 const IID_IMF_TRANSFORM: Guid = Guid {
@@ -472,6 +496,16 @@ unsafe fn sample_convert_to_contiguous_buffer(
     f(sample, out_buf)
 }
 
+/// Índices en la vtable de `IMFSample`.
+const SAMPLE_SET_TIME: usize = 36;
+const SAMPLE_SET_DURATION: usize = 38;
+
+unsafe fn sample_set_i64(sample: *mut c_void, method: usize, value: i64) -> HResult {
+    let f: extern "system" fn(*mut c_void, i64) -> HResult =
+        std::mem::transmute(vtable_entry(sample, method));
+    f(sample, value)
+}
+
 unsafe fn sample_add_buffer(sample: *mut c_void, buf: *mut c_void) -> HResult {
     let f: extern "system" fn(*mut c_void, *mut c_void) -> HResult =
         std::mem::transmute(vtable_entry(sample, 42));
@@ -502,6 +536,9 @@ unsafe fn buffer_set_current_length(buf: *mut c_void, len: u32) -> HResult {
 
 struct MfAudioDecoder {
     mft: *mut c_void,
+    /// Muestras por paquete, para fechar cada uno.
+    frame_samples: u32,
+    packets: i64,
     com_inited: bool,
     mf_started: bool,
 }
@@ -522,6 +559,7 @@ impl MfAudioDecoder {
             &MF_AUDIO_FORMAT_AAC,
             Some(&user_data),
             true,
+            if is_eld { 480 } else { 1024 },
         )
     }
 
@@ -544,6 +582,7 @@ impl MfAudioDecoder {
             &MF_AUDIO_FORMAT_ALAC,
             Some(&cookie),
             false,
+            spf,
         )
     }
 
@@ -552,6 +591,7 @@ impl MfAudioDecoder {
         subtype: &Guid,
         user_data: Option<&[u8]>,
         is_aac: bool,
+        frame_samples: u32,
     ) -> Result<Self, String> {
         unsafe {
             let hr_co = CoInitializeEx(null_mut(), COINIT_MULTITHREADED);
@@ -615,6 +655,8 @@ impl MfAudioDecoder {
 
             let mut dec = Self {
                 mft,
+                frame_samples,
+                packets: 0,
                 com_inited,
                 mf_started: true,
             };
@@ -682,6 +724,14 @@ impl MfAudioDecoder {
             }
             com_release(buf);
 
+            // El decodificador ALAC rechaza las muestras sin fecha (MF_E_NO_SAMPLE_TIMESTAMP).
+            // Se calcula desde el conteo, en unidades de 100 ns, para no acumular redondeos.
+            let at = |n: i64| n * self.frame_samples as i64 * 10_000_000 / 44_100;
+            let start = at(self.packets);
+            let _ = sample_set_i64(sample, SAMPLE_SET_TIME, start);
+            let _ = sample_set_i64(sample, SAMPLE_SET_DURATION, at(self.packets + 1) - start);
+            self.packets += 1;
+
             let mut hr = mft_process_input(self.mft, 0, sample, 0);
             if hr == MF_E_NOTACCEPTING {
                 self.drain(&mut out_pcm);
@@ -732,6 +782,10 @@ impl MfAudioDecoder {
             let hr = mft_process_output(self.mft, 0, 1, &mut out_data, &mut status);
             if !out_data.p_events.is_null() {
                 com_release(out_data.p_events);
+            }
+            if out_data.p_sample != out_sample {
+                // El decodificador entregó su propia muestra: la nuestra quedó sin usar
+                com_release(out_sample);
             }
 
             if hr == MF_E_TRANSFORM_STREAM_CHANGE {
@@ -818,6 +872,268 @@ pub fn wrap_aac_eld_flv_tag(payload: &[u8], timestamp_ms: u32) -> Vec<u8> {
     out
 }
 
+/// Bloque de PCM que se entrega a WinMM: 2 frames AAC-ELD = 960 muestras estéreo 16-bit (~21.8 ms).
+const PCM_BLOCK_BYTES: usize = 1920 * 2;
+
+/// Mantiene constante el retardo del audio respecto del video.
+///
+/// El retardo total es `cola propia + cola de WinMM`. Tras un corte de Wi-Fi (o el arranque de
+/// ffmpeg) llega una ráfaga que engorda la cola de WinMM y, como entra y sale un bloque por turno,
+/// ese atraso extra ya no se iba nunca. Aquí se detecta el sobrante *sostenido* y se absorbe con un
+/// fundido, y los cambios de sincronización del usuario modifican de verdad el retardo total.
+struct AudioPacer {
+    queue: VecDeque<Vec<u8>>,
+    started: bool,
+    skip: usize,
+    window_min: usize,
+    window_len: usize,
+    /// Colchón que se respeta en WinMM; crece si se comprueba que hace falta más.
+    slack: usize,
+    last_trim: Option<Trim>,
+}
+
+/// Último recorte hecho por `AudioPacer`, para comprobar si fue acertado.
+struct Trim {
+    /// Nivel que tenía WinMM antes de recortar.
+    level_before: usize,
+    windows_since: u32,
+    /// El nivel llegó a bajar hasta el colchón: el recorte se completó.
+    settled: bool,
+    /// El recorte anterior tampoco había logrado bajar el nivel.
+    retry: bool,
+}
+
+impl AudioPacer {
+    /// Colchón inicial en WinMM: el bloque que suena + el siguiente.
+    const SLACK_BLOCKS: usize = 2;
+    /// Hasta dónde puede crecer el colchón (~110 ms).
+    const MAX_SLACK_BLOCKS: usize = 5;
+    /// Si el sobrante reaparece en este lapso (~10 s) tras recortarlo, no era sobrante.
+    const REGROWTH_WINDOWS: u32 = 10;
+    /// Turnos observados antes de decidir (~1 s). Si en ese lapso la red consumió el colchón
+    /// aunque sea una vez, el sobrante era necesario y no se toca.
+    const WINDOW: usize = 46;
+
+    fn new() -> Self {
+        Self {
+            queue: VecDeque::with_capacity(32),
+            started: false,
+            skip: 0,
+            window_min: usize::MAX,
+            window_len: 0,
+            slack: Self::SLACK_BLOCKS,
+            last_trim: None,
+        }
+    }
+
+    /// Al cerrar cada ventana decide cuántos bloques sobran.
+    fn end_window(&mut self) {
+        let level = self.window_min;
+        self.window_min = usize::MAX;
+        self.window_len = 0;
+
+        let mut retry = false;
+        if let Some(trim) = &mut self.last_trim {
+            trim.windows_since += 1;
+            if level <= self.slack {
+                trim.settled = true;
+            } else if level >= trim.level_before {
+                if trim.settled || trim.retry {
+                    // Se recortó y volvió al mismo nivel: el dispositivo (ej. Bluetooth) o la red lo
+                    // necesitan. Aceptarlo evita provocar un corte una y otra vez.
+                    self.slack = trim.level_before.min(Self::MAX_SLACK_BLOCKS).max(self.slack);
+                } else {
+                    // Quizá la ventana anterior midió a mitad de una ráfaga: un intento más.
+                    retry = true;
+                }
+            }
+            if trim.windows_since >= Self::REGROWTH_WINDOWS {
+                self.last_trim = None;
+            }
+        }
+        self.skip = level.saturating_sub(self.slack);
+        if self.skip > 0 {
+            self.last_trim = Some(Trim { level_before: level, windows_since: 0, settled: false, retry });
+        }
+    }
+
+    fn flush(&mut self) {
+        *self = Self::new();
+    }
+
+    /// Recibe un bloque y devuelve lo que toca reproducir ahora (o nada).
+    /// `target` = bloques de retardo pedidos; `in_flight` = bloques aún en WinMM.
+    fn push(&mut self, block: Vec<u8>, target: usize, in_flight: usize) -> Option<Vec<u8>> {
+        self.queue.push_back(block);
+
+        if self.started {
+            self.window_min = self.window_min.min(in_flight);
+            self.window_len += 1;
+            if self.window_len >= Self::WINDOW {
+                self.end_window();
+            }
+        }
+
+        if self.skip > 0 {
+            // Dejar que WinMM consuma su sobrante; el turno siguiente funde los bloques acumulados.
+            self.skip -= 1;
+            return None;
+        }
+
+        if self.queue.len() <= target {
+            // Llenando el retardo inicial, o el usuario pidió más: rellenar con silencio
+            // para que el aumento sea real y no salga del colchón de WinMM.
+            return self.started.then(|| vec![0u8; PCM_BLOCK_BYTES]);
+        }
+
+        self.started = true;
+        let surplus = self.queue.len() - target;
+        let first = self.queue.pop_front()?;
+        if surplus == 1 {
+            return Some(first);
+        }
+        // Sobran bloques: saltar al más reciente que corresponde, con fundido para que no se note.
+        let last = self.queue.drain(..surplus - 1).next_back()?;
+        Some(crossfade_s16(first, &last))
+    }
+}
+
+/// Funde linealmente dos bloques PCM 16-bit estéreo del mismo tamaño.
+fn crossfade_s16(mut from: Vec<u8>, to: &[u8]) -> Vec<u8> {
+    let frames = (from.len().min(to.len()) / 4).max(1) as i32;
+    for (i, (a, b)) in from.chunks_exact_mut(4).zip(to.chunks_exact(4)).enumerate() {
+        let w = i as i32;
+        for ch in [0usize, 2] {
+            let x = i16::from_le_bytes([a[ch], a[ch + 1]]) as i32;
+            let y = i16::from_le_bytes([b[ch], b[ch + 1]]) as i32;
+            let mixed = ((x * (frames - w) + y * w) / frames) as i16;
+            a[ch..ch + 2].copy_from_slice(&mixed.to_le_bytes());
+        }
+    }
+    from
+}
+
+/// Buffer de reordenamiento RTP: entrega los paquetes en orden y descarta duplicados.
+#[derive(Default)]
+struct RtpReorder {
+    expected: Option<u16>,
+    waiting: BTreeMap<u16, Vec<u8>>,
+    /// Último paquete entregado, para cubrir pérdidas cortas.
+    last: Vec<u8>,
+    /// Secuencia más alta recibida, para notar cada hueco una sola vez.
+    highest: Option<u16>,
+}
+
+impl RtpReorder {
+    /// Paquetes que se esperan antes de dar por perdido el que falta (latencia mínima).
+    const MAX_WAITING: usize = 2;
+    /// Pérdidas seguidas que se cubren repitiendo el paquete anterior (~11 ms cada uno). Así el
+    /// audio conserva su duración: sin esto, cada pérdida vaciaba un poco el colchón de
+    /// reproducción hasta provocar un silencio. En cortes más largos repetir sonaría peor.
+    const MAX_CONCEALED: usize = 4;
+
+    /// Salto de secuencia a partir del cual ya no es una pérdida, sino otro punto del audio.
+    const MAX_GAP: i16 = 16;
+
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Si `seq` revela paquetes que faltan, devuelve `(primero, cuántos)` para pedirlos de nuevo.
+    fn new_gap(&mut self, seq: u16) -> Option<(u16, u16)> {
+        let step = match self.highest {
+            Some(high) => seq.wrapping_sub(high) as i16,
+            None => 1,
+        };
+        if step <= 0 {
+            return None; // atrasado, repetido o reenviado
+        }
+        self.highest = Some(seq);
+        let missing = step - 1;
+        (1..=Self::MAX_GAP)
+            .contains(&missing)
+            .then(|| (seq.wrapping_sub(missing as u16), missing as u16))
+    }
+
+    /// Inserta un paquete y devuelve los que ya se pueden decodificar, en orden.
+    fn push(&mut self, seq: u16, payload: Vec<u8>) -> Vec<Vec<u8>> {
+        let Some(exp) = self.expected else {
+            self.expected = Some(seq.wrapping_add(1));
+            self.last.clone_from(&payload);
+            return vec![payload];
+        };
+        let ahead = seq.wrapping_sub(exp) as i16;
+        if ahead < 0 {
+            return Vec::new(); // viejo o duplicado
+        }
+        if ahead > Self::MAX_GAP {
+            // Salto grande de secuencia (ej. pausa/reanudar): resincronizar
+            self.waiting.clear();
+            self.expected = Some(seq.wrapping_add(1));
+            self.last.clone_from(&payload);
+            return vec![payload];
+        }
+
+        let mut ready = Vec::new();
+        self.waiting.insert(seq, payload);
+        let mut next = exp;
+        if self.waiting.len() > Self::MAX_WAITING {
+            // El que falta ya no llegó: saltar hasta el primero disponible
+            let mut missing = 0usize;
+            while !self.waiting.contains_key(&next) {
+                next = next.wrapping_add(1);
+                missing += 1;
+            }
+            if missing <= Self::MAX_CONCEALED {
+                ready.extend(std::iter::repeat_with(|| self.last.clone()).take(missing));
+            }
+        }
+        // Entregar todo lo contiguo, para volver de inmediato al modo sin espera
+        while let Some(p) = self.waiting.remove(&next) {
+            ready.push(p);
+            next = next.wrapping_add(1);
+        }
+        if let Some(p) = ready.last() {
+            self.last.clone_from(p);
+        }
+        self.expected = Some(next);
+        ready
+    }
+}
+
+/// Secuencia y posición del audio en un paquete RTP normal (`0x60`) o reenviado (`0x56`, que lleva
+/// el paquete original tras 4 bytes). `None` para el resto, como los avisos de sincronía (`0x54`).
+fn rtp_audio(pkt: &[u8]) -> Option<(u16, usize)> {
+    match pkt.get(1)? & 0x7F {
+        0x60 if pkt.len() > 12 => Some((u16::from_be_bytes([pkt[2], pkt[3]]), 12)),
+        0x56 if pkt.len() > 16 => Some((u16::from_be_bytes([pkt[6], pkt[7]]), 16)),
+        _ => None,
+    }
+}
+
+/// Petición RAOP (`0x55`) para que el iPhone reenvíe `count` paquetes a partir de `first`.
+fn resend_request(request_seq: u16, first: u16, count: u16) -> [u8; 8] {
+    let (r, f, c) = (request_seq.to_be_bytes(), first.to_be_bytes(), count.to_be_bytes());
+    [0x80, 0x80 | 0x55, r[0], r[1], f[0], f[1], c[0], c[1]]
+}
+
+/// Indica si `ffmpeg.exe` está junto al programa o en el `PATH` (donde lo busca `Command`).
+pub fn ffmpeg_available() -> bool {
+    let beside = std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().map(|d| d.join("ffmpeg.exe")));
+    beside.is_some_and(|p| p.is_file())
+        || std::env::var_os("PATH")
+            .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join("ffmpeg.exe").is_file()))
+}
+
+/// Motivo por el que una sesión quedó sin sonido, para avisarlo en la ventana.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AudioIssue {
+    NoFfmpeg,
+    Other(String),
+}
+
 struct FfmpegEldPipe {
     child: Child,
     stdin: Option<ChildStdin>,
@@ -844,6 +1160,7 @@ impl FfmpegEldPipe {
         local_volume_pct: Arc<AtomicU32>,
         muted: Arc<AtomicBool>,
         audio_delay_ms: Arc<AtomicU32>,
+        flush_gen: Arc<AtomicU32>,
         session_active: Arc<AtomicBool>,
         app_running: Arc<AtomicBool>,
     ) -> Result<Self, String> {
@@ -902,44 +1219,45 @@ impl FfmpegEldPipe {
                     return;
                 }
             };
-            // Acumular en bloques exactos de 2 frames AAC-ELD (2 * 1920 = 3840 bytes = ~21.7 ms)
-            // con cola de sincronización A/V ajustable en vivo (`audio_delay_ms`).
-            const CHUNK_BYTES: usize = 1920 * 2;
-            let mut read_buf = [0u8; 3840];
-            let mut accum: Vec<u8> = Vec::with_capacity(CHUNK_BYTES * 2);
-            let mut delay_queue: VecDeque<Vec<u8>> = VecDeque::with_capacity(32);
+            // Acumular en bloques exactos de 2 frames AAC-ELD (2 * 1920 = 3840 bytes = ~21.7 ms).
+            // `AudioPacer` mantiene el retardo A/V pedido (`audio_delay_ms`) sin que derive.
+            let mut read_buf = [0u8; PCM_BLOCK_BYTES];
+            let mut accum: Vec<u8> = Vec::with_capacity(PCM_BLOCK_BYTES * 2);
+            let mut pacer = AudioPacer::new();
+            let mut seen_flush = flush_gen.load(Ordering::Relaxed);
             let mut logged_pcm = false;
 
             while session_active.load(Ordering::Relaxed) && app_running.load(Ordering::Relaxed) {
-                match stdout.read(&mut read_buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        accum.extend_from_slice(&read_buf[..n]);
-                        while accum.len() >= CHUNK_BYTES {
-                            let chunk: Vec<u8> = accum.drain(..CHUNK_BYTES).collect();
-                            delay_queue.push_back(chunk);
+                let n = match stdout.read(&mut read_buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                };
 
-                            let target_ms = audio_delay_ms.load(Ordering::Relaxed);
-                            let target_chunks = ((target_ms + 11) / 22).min(25) as usize;
+                let flush_now = flush_gen.load(Ordering::Relaxed);
+                if flush_now != seen_flush {
+                    seen_flush = flush_now;
+                    pacer.flush();
+                    player.reset();
+                }
 
-                            // Si la cola supera el retardo objetivo, reproducir para mantener sincronía exacta
-                            while delay_queue.len() > target_chunks {
-                                if let Some(out_chunk) = delay_queue.pop_front() {
-                                    if !logged_pcm {
-                                        println!(
-                                            "[Audio] Reproducción PCM activa ({} bytes/bloque, sync={} ms)",
-                                            out_chunk.len(),
-                                            target_ms
-                                        );
-                                        logged_pcm = true;
-                                    }
-                                    let gain = effective_gain(&volume_bits, &local_volume_pct, &muted);
-                                    player.write_pcm(out_chunk, gain);
-                                }
-                            }
+                accum.extend_from_slice(&read_buf[..n]);
+                while accum.len() >= PCM_BLOCK_BYTES {
+                    let block: Vec<u8> = accum.drain(..PCM_BLOCK_BYTES).collect();
+                    let target_ms = audio_delay_ms.load(Ordering::Relaxed);
+                    let target_blocks = ((target_ms + 11) / 22).min(25) as usize;
+                    let in_flight = player.blocks_in_flight();
+                    if let Some(out) = pacer.push(block, target_blocks, in_flight) {
+                        if !logged_pcm {
+                            println!(
+                                "[Audio] Reproducción PCM activa ({} bytes/bloque, sync={} ms)",
+                                out.len(),
+                                target_ms
+                            );
+                            logged_pcm = true;
                         }
+                        let gain = effective_gain(&volume_bits, &local_volume_pct, &muted);
+                        player.write_pcm(out, gain);
                     }
-                    Err(_) => break,
                 }
             }
         });
@@ -996,192 +1314,170 @@ pub fn airplay_db_to_gain(db: f32) -> f32 {
     }
 }
 
-/// Inicia el hilo receptor UDP RTP de audio en `data_port` (por defecto 7011).
+/// Sockets UDP (no bloqueantes) de un stream de audio.
+pub struct AudioSockets {
+    pub data: Arc<UdpSocket>,
+    /// Canal de control: por aquí llegan los paquetes reenviados y los avisos de sincronía.
+    pub control: Arc<UdpSocket>,
+    /// Canal de control del iPhone, adonde se piden los reenvíos (si lo informó).
+    pub phone_control: Option<SocketAddr>,
+}
+
+/// Controles compartidos con la interfaz y con el hilo de control AirPlay.
+#[derive(Clone)]
+pub struct AudioControls {
+    pub airplay_volume_bits: Arc<AtomicU32>,
+    pub local_volume_pct: Arc<AtomicU32>,
+    pub muted: Arc<AtomicBool>,
+    pub delay_ms: Arc<AtomicU32>,
+    /// Se incrementa con cada `FLUSH` del iPhone.
+    pub flush_gen: Arc<AtomicU32>,
+    pub session_active: Arc<AtomicBool>,
+    pub app_running: Arc<AtomicBool>,
+}
+
+/// Receptor UDP RTP de audio. Bloquea hasta que termina la sesión; devuelve el motivo si no hay sonido.
 pub fn run_audio_receiver(
-    data_port: u16,
+    socks: AudioSockets,
     ct: u8,
     spf: u32,
     cipher: Option<Aes128Cbc>,
-    volume_bits: Arc<AtomicU32>,
-    local_volume_pct: Arc<AtomicU32>,
-    muted: Arc<AtomicBool>,
-    audio_delay_ms: Arc<AtomicU32>,
-    session_active: Arc<AtomicBool>,
-    app_running: Arc<AtomicBool>,
-) -> io::Result<()> {
-    let sock = UdpSocket::bind(format!("0.0.0.0:{}", data_port))?;
-    sock.set_read_timeout(Some(Duration::from_millis(200)))?;
-
-    let mut player_opt = if ct != 8 {
-        match WinMmPlayer::new(44100, 2, 16) {
-            Ok(p) => Some(p),
-            Err(e) => {
-                eprintln!("[Audio] No se pudo abrir salida de audio Windows: {}", e);
-                return Ok(());
-            }
-        }
-    } else {
-        None
+    ctl: AudioControls,
+    activity: &Activity,
+) -> Result<(), AudioIssue> {
+    let open_player = || {
+        WinMmPlayer::new(44100, 2, 16).map_err(|e| {
+            eprintln!("[Audio] No se pudo abrir salida de audio Windows: {}", e);
+            AudioIssue::Other(e)
+        })
     };
+    let decoder_failed = |name: &str, e: String| {
+        eprintln!("[Audio] Error iniciando decodificador {}: {}", name, e);
+        AudioIssue::Other(format!("{}: {}", name, e))
+    };
+
+    let mut player_opt = if ct != 8 { Some(open_player()?) } else { None };
 
     let mut decoder = match ct {
         1 => {
             println!("[Audio] Formato negociado: PCM 16-bit 44.1kHz estéreo (ct=1)");
             AudioDecoderKind::PcmBe16
         }
-        2 => match MfAudioDecoder::new_alac(spf.max(352)) {
-            Ok(d) => {
-                println!("[Audio] Formato negociado: ALAC 44.1kHz (ct=2, spf={})", spf);
-                AudioDecoderKind::Mf(d)
-            }
-            Err(e) => {
-                eprintln!("[Audio] Error iniciando decodificador ALAC: {}", e);
-                return Ok(());
-            }
-        },
-        4 => match MfAudioDecoder::new_aac(false) {
-            Ok(d) => {
-                println!("[Audio] Formato negociado: AAC-LC 44.1kHz (ct=4)");
-                AudioDecoderKind::Mf(d)
-            }
-            Err(e) => {
-                eprintln!("[Audio] Error iniciando decodificador AAC-LC: {}", e);
-                return Ok(());
-            }
-        },
-        8 => match FfmpegEldPipe::start(
-            volume_bits.clone(),
-            local_volume_pct.clone(),
-            muted.clone(),
-            audio_delay_ms.clone(),
-            session_active.clone(),
-            app_running.clone(),
-        ) {
-            Ok(pipe) => {
-                println!("[Audio] Formato negociado: AAC-ELD 44.1kHz estéreo (ct=8) — decodificando con FFmpeg FLV + WinMM");
-                AudioDecoderKind::FfmpegEld(pipe)
-            }
-            Err(e) => {
+        2 => {
+            let d = MfAudioDecoder::new_alac(spf.max(352)).map_err(|e| decoder_failed("ALAC", e))?;
+            println!("[Audio] Formato negociado: ALAC 44.1kHz (ct=2, spf={})", spf);
+            AudioDecoderKind::Mf(d)
+        }
+        4 => {
+            let d = MfAudioDecoder::new_aac(false).map_err(|e| decoder_failed("AAC-LC", e))?;
+            println!("[Audio] Formato negociado: AAC-LC 44.1kHz (ct=4)");
+            AudioDecoderKind::Mf(d)
+        }
+        8 => {
+            let pipe = FfmpegEldPipe::start(
+                ctl.airplay_volume_bits.clone(),
+                ctl.local_volume_pct.clone(),
+                ctl.muted.clone(),
+                ctl.delay_ms.clone(),
+                ctl.flush_gen.clone(),
+                ctl.session_active.clone(),
+                ctl.app_running.clone(),
+            )
+            .map_err(|e| {
                 eprintln!("[Audio] {}", e);
-                return Ok(());
-            }
-        },
+                if ffmpeg_available() {
+                    AudioIssue::Other(e)
+                } else {
+                    AudioIssue::NoFfmpeg
+                }
+            })?;
+            println!("[Audio] Formato negociado: AAC-ELD 44.1kHz estéreo (ct=8) — decodificando con FFmpeg FLV + WinMM");
+            AudioDecoderKind::FfmpegEld(pipe)
+        }
         other => {
             eprintln!("[Audio] Códec ct={} no reconocido; intentando AAC-LC...", other);
-            match MfAudioDecoder::new_aac(false) {
-                Ok(d) => AudioDecoderKind::Mf(d),
-                Err(_) => return Ok(()),
-            }
+            let d = MfAudioDecoder::new_aac(false).map_err(|e| decoder_failed("AAC-LC", e))?;
+            AudioDecoderKind::Mf(d)
         }
     };
 
     let mut buf = [0u8; 8192];
     let mut logged_rtp = false;
-    let mut expected_seq: Option<u16> = None;
-    let mut reorder_buf: std::collections::BTreeMap<u16, Vec<u8>> = std::collections::BTreeMap::new();
+    let mut reorder = RtpReorder::default();
+    let mut seen_flush = ctl.flush_gen.load(Ordering::Relaxed);
 
-    while session_active.load(Ordering::Relaxed) && app_running.load(Ordering::Relaxed) {
-        let n = match sock.recv(&mut buf) {
-            Ok(n) if n > 12 => n,
-            Ok(_) => continue,
-            Err(e)
-                if e.kind() == io::ErrorKind::WouldBlock
-                    || e.kind() == io::ErrorKind::TimedOut =>
-            {
+    let mut resend_requests = 0u16;
+    let inputs = [&*socks.data, &*socks.control];
+
+    while ctl.session_active.load(Ordering::Relaxed) && ctl.app_running.load(Ordering::Relaxed) {
+        let Ok(ready) = net::wait_any(inputs.map(|s| s.as_raw_socket()), Duration::from_millis(100))
+        else {
+            break;
+        };
+        for (sock, _) in inputs.iter().zip(ready).filter(|(_, ready)| *ready) {
+            let n = match sock.recv(&mut buf) {
+                Ok(n) => n,
+                // Un paquete problemático (ej. ICMP o demasiado grande) no debe dejar mudo al resto
+                Err(_) => {
+                    std::thread::sleep(Duration::from_millis(1));
+                    continue;
+                }
+            };
+            activity.touch();
+
+            let flush_now = ctl.flush_gen.load(Ordering::Relaxed);
+            if flush_now != seen_flush {
+                seen_flush = flush_now;
+                reorder.reset();
+                if let Some(ref mut player) = player_opt {
+                    player.reset();
+                }
+            }
+
+            let Some((seq, payload_start)) = rtp_audio(&buf[..n]) else {
                 continue;
+            };
+
+            // Pedir enseguida lo que falta: si el iPhone lo reenvía antes de que se agote la espera
+            // de `RtpReorder`, la pérdida no se nota y no se suma ningún retraso.
+            if let (Some((first, count)), Some(phone)) = (reorder.new_gap(seq), socks.phone_control) {
+                let _ = socks.control.send_to(&resend_request(resend_requests, first, count), phone);
+                resend_requests = resend_requests.wrapping_add(1);
             }
-            Err(_) => break,
-        };
 
-        let pt = buf[1] & 0x7F;
-        let (seq, payload_start) = if pt == 0x60 {
-            (u16::from_be_bytes([buf[2], buf[3]]), 12)
-        } else if pt == 0x56 && n > 16 {
-            (u16::from_be_bytes([buf[6], buf[7]]), 16)
-        } else {
-            continue;
-        };
-
-        let mut payload = buf[payload_start..n].to_vec();
-        if let Some(ref cbc) = cipher {
-            cbc.decrypt_raop_packet(&mut payload);
-        }
-
-        if !logged_rtp && !payload.is_empty() {
-            println!(
-                "[Audio] Primer paquete RTP recibido en UDP {} ({} bytes, pt=0x{:02X}, dec[0]=0x{:02X})",
-                data_port,
-                payload.len(),
-                pt,
-                payload[0]
-            );
-            logged_rtp = true;
-        }
-
-        // Pequeño buffer de reordenamiento RTP (evita saltos/duplicados por Wi-Fi)
-        let mut ready_frames: Vec<Vec<u8>> = Vec::new();
-        match expected_seq {
-            None => {
-                expected_seq = Some(seq.wrapping_add(1));
-                ready_frames.push(payload);
+            let mut payload = buf[payload_start..n].to_vec();
+            if let Some(ref cbc) = cipher {
+                cbc.decrypt_raop_packet(&mut payload);
             }
-            Some(exp) => {
-                let diff = seq.wrapping_sub(exp) as i16;
-                if diff < 0 {
-                    // Paquete viejo o duplicado: ignorar
-                } else if diff == 0 {
-                    ready_frames.push(payload);
-                    let mut next = exp.wrapping_add(1);
-                    while let Some(p) = reorder_buf.remove(&next) {
-                        ready_frames.push(p);
-                        next = next.wrapping_add(1);
-                    }
-                    expected_seq = Some(next);
-                } else if diff <= 16 {
-                    reorder_buf.insert(seq, payload);
-                    // Si hay más de 2 paquetes esperando, avanzar para mantener latencia mínima
-                    if reorder_buf.len() > 2 {
-                        let mut next = exp;
-                        while reorder_buf.len() > 1 {
-                            if let Some(p) = reorder_buf.remove(&next) {
-                                ready_frames.push(p);
-                            }
-                            next = next.wrapping_add(1);
+
+            if !logged_rtp && !payload.is_empty() {
+                println!(
+                    "[Audio] Primer paquete RTP recibido ({} bytes, dec[0]=0x{:02X})",
+                    payload.len(),
+                    payload[0]
+                );
+                logged_rtp = true;
+            }
+
+            for frame_payload in reorder.push(seq, payload) {
+                let pcm = match decoder {
+                    AudioDecoderKind::PcmBe16 => {
+                        let mut pcm = frame_payload;
+                        for chunk in pcm.chunks_exact_mut(2) {
+                            chunk.swap(0, 1);
                         }
-                        expected_seq = Some(next);
+                        pcm
                     }
-                } else {
-                    // Salto grande de secuencia (ej. pausa/reanudar): resincronizar
-                    reorder_buf.clear();
-                    expected_seq = Some(seq.wrapping_add(1));
-                    ready_frames.push(payload);
-                }
-            }
-        }
-
-        for frame_payload in ready_frames {
-            match decoder {
-                AudioDecoderKind::PcmBe16 => {
-                    let mut pcm = frame_payload;
-                    for chunk in pcm.chunks_exact_mut(2) {
-                        chunk.swap(0, 1);
+                    AudioDecoderKind::Mf(ref mut mf) => mf.decode(&frame_payload),
+                    AudioDecoderKind::FfmpegEld(ref mut pipe) => {
+                        pipe.feed_frame(&frame_payload);
+                        continue;
                     }
-                    let gain = effective_gain(&volume_bits, &local_volume_pct, &muted);
-                    if let Some(ref mut player) = player_opt {
-                        player.write_pcm(pcm, gain);
-                    }
-                }
-                AudioDecoderKind::Mf(ref mut mf) => {
-                    let pcm = mf.decode(&frame_payload);
-                    if !pcm.is_empty() {
-                        let gain = effective_gain(&volume_bits, &local_volume_pct, &muted);
-                        if let Some(ref mut player) = player_opt {
-                            player.write_pcm(pcm, gain);
-                        }
-                    }
-                }
-                AudioDecoderKind::FfmpegEld(ref mut pipe) => {
-                    pipe.feed_frame(&frame_payload);
+                };
+                if let (false, Some(player)) = (pcm.is_empty(), player_opt.as_mut()) {
+                    let gain =
+                        effective_gain(&ctl.airplay_volume_bits, &ctl.local_volume_pct, &ctl.muted);
+                    player.write_pcm(pcm, gain);
                 }
             }
         }
@@ -1196,10 +1492,62 @@ mod tests {
 
     #[test]
     fn can_initialize_windows_aac_decoder() {
-        if std::env::var("CI").is_ok() {
-            return;
-        }
         let _aac = MfAudioDecoder::new_aac(false).expect("AAC-LC MFT debe inicializarse en Windows");
+    }
+
+    #[test]
+    fn windows_aac_decoder_plays_a_real_tone() {
+        // Tono de 1 kHz en AAC-LC (ADTS: cabecera de 7 bytes con el largo de cada paquete)
+        let clip = include_bytes!("testdata/tone_1khz.aac");
+        let mut dec = MfAudioDecoder::new_aac(false).expect("AAC-LC MFT debe inicializarse en Windows");
+        let (mut pos, mut packets, mut pcm) = (0usize, 0usize, Vec::new());
+        while pos + 7 <= clip.len() {
+            let h = &clip[pos..];
+            let len = ((h[3] as usize & 3) << 11) | ((h[4] as usize) << 3) | (h[5] as usize >> 5);
+            pcm.extend(dec.decode(&h[7..len]));
+            pos += len;
+            packets += 1;
+        }
+        let samples: Vec<i16> = pcm.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
+        let frames = samples.len() / 2;
+        assert!(frames >= (packets - 2) * 1024, "{} paquetes, solo {} muestras", packets, frames);
+        // Volumen del tramo central: 7296 según un decodificador de referencia
+        let middle = &samples[samples.len() / 3..samples.len() * 2 / 3];
+        let rms = (middle.iter().map(|&s| (s as f64).powi(2)).sum::<f64>() / middle.len() as f64).sqrt();
+        assert!((6500.0..8100.0).contains(&rms), "volumen inesperado: {:.0}", rms);
+    }
+
+    /// Frame ALAC estéreo de 16 bits sin comprimir (formato "escape"): no depende de un codificador
+    /// y su resultado debe ser idéntico a la entrada.
+    fn alac_verbatim_frame(pcm: &[i16]) -> Vec<u8> {
+        let mut bits: Vec<bool> = Vec::new();
+        let mut put = |value: u32, n: u32| bits.extend((0..n).rev().map(|b| value >> b & 1 == 1));
+        put(1, 3); // elemento: par de canales
+        put(0, 4); // instancia
+        put(0, 12); // sin uso
+        put(1, 1); // trae el número de muestras
+        put(0, 2); // sin bytes desplazados
+        put(1, 1); // sin comprimir
+        put(pcm.len() as u32 / 2, 32);
+        pcm.iter().for_each(|&s| put(s as u16 as u32, 16));
+        put(7, 3); // fin
+        bits.chunks(8)
+            .map(|c| c.iter().enumerate().fold(0u8, |a, (i, &b)| a | (b as u8) << (7 - i)))
+            .collect()
+    }
+
+    #[test]
+    fn windows_alac_decoder_is_lossless() {
+        let mut dec = MfAudioDecoder::new_alac(352).expect("ALAC MFT debe inicializarse en Windows");
+        let mut got = Vec::new();
+        let mut want = Vec::new();
+        for f in 0..20i32 {
+            let pcm: Vec<i16> = (0..704).map(|i| ((i * 37 + f * 1009) % 30000 - 15000) as i16).collect();
+            got.extend(dec.decode(&alac_verbatim_frame(&pcm)));
+            want.extend(pcm.iter().flat_map(|s| s.to_le_bytes()));
+        }
+        assert_eq!(got.len(), want.len(), "debe salir todo el audio, sin retener paquetes");
+        assert!(got == want, "el PCM decodificado no coincide");
     }
 
     #[test]
@@ -1210,5 +1558,198 @@ mod tests {
         let tag = wrap_aac_eld_flv_tag(&[0x00, 0x68, 0x34, 0x00], 11);
         assert_eq!(tag[0], 0x08);
         assert_eq!(tag.len(), 21);
+    }
+
+    fn ids(v: Vec<Vec<u8>>) -> Vec<u8> {
+        v.into_iter().map(|p| p[0]).collect()
+    }
+
+    #[test]
+    fn rtp_reorder_recovers_after_a_lost_packet() {
+        let mut r = RtpReorder::default();
+        let base = 65533u16; // cruza el límite de 16 bits
+        let mut out = Vec::new();
+        for i in 0..20u8 {
+            if i == 5 {
+                continue; // perdido
+            }
+            let got = ids(r.push(base.wrapping_add(i as u16), vec![i]));
+            if i > 8 {
+                assert_eq!(got, vec![i], "tras la pérdida debe volver a entregar sin espera");
+            }
+            out.extend(got);
+        }
+        // El perdido (5) se cubre repitiendo el 4: 20 paquetes enviados, 20 reproducidos
+        let want: Vec<u8> = (0..20).map(|i| if i == 5 { 4 } else { i }).collect();
+        assert_eq!(out, want);
+    }
+
+    #[test]
+    fn rtp_reorder_does_not_loop_audio_on_long_losses() {
+        let mut r = RtpReorder::default();
+        r.push(0, vec![0]);
+        let mut out = Vec::new();
+        for s in 8..12u8 {
+            out.extend(ids(r.push(s as u16, vec![s])));
+        }
+        assert_eq!(out, vec![8, 9, 10, 11]);
+    }
+
+    #[test]
+    fn lost_packets_are_requested_once_and_fit_back_in() {
+        let mut r = RtpReorder::default();
+        let (mut asked, mut out) = (Vec::new(), Vec::new());
+        // Cruza el límite de 16 bits. Se pierden 65535, 0 y 3; los reenvíos llegan un paquete después
+        for s in [65533u16, 65534, 1, 65535, 0, 2, 4, 3, 5, 6] {
+            asked.extend(r.new_gap(s));
+            out.extend(ids(r.push(s, vec![s as u8])));
+        }
+        assert_eq!(asked, vec![(65535, 2), (3, 1)]);
+        assert_eq!(out, vec![253, 254, 255, 0, 1, 2, 3, 4, 5, 6], "sin repetir ni omitir ninguno");
+        // Un salto grande es otro punto del audio, no una pérdida
+        assert_eq!(r.new_gap(500), None);
+        assert_eq!(r.new_gap(502), Some((501, 1)));
+    }
+
+    #[test]
+    fn control_channel_packets_follow_raop_format() {
+        assert_eq!(resend_request(0x0102, 0xFFFE, 3), [0x80, 0xD5, 1, 2, 0xFF, 0xFE, 0, 3]);
+        let mut rtp = vec![0x80, 0x60, 0x12, 0x34, 0, 0, 0, 0, 0, 0, 0, 0, 0xAA, 0xBB];
+        assert_eq!(rtp_audio(&rtp), Some((0x1234, 12)));
+        // Reenviado: 4 bytes de cabecera + el paquete original
+        let resent = [&[0x80, 0xD6, 0, 1][..], &rtp].concat();
+        assert_eq!(rtp_audio(&resent), Some((0x1234, 16)));
+        assert_eq!(resent[16..], rtp[12..]);
+        // Aviso de sincronía, reenvío vacío y paquetes cortados: se ignoran
+        rtp[1] = 0xD4;
+        assert_eq!(rtp_audio(&rtp), None);
+        assert_eq!(rtp_audio(&resent[..16]), None);
+        for n in 0..=12 {
+            assert_eq!(rtp_audio(&resent[4..][..n]), None);
+        }
+    }
+
+    #[test]
+    fn rtp_reorder_sorts_and_drops_duplicates() {
+        let mut r = RtpReorder::default();
+        let mut out = Vec::new();
+        for s in [10u16, 12, 11, 11, 10, 13, 15, 14, 100, 101, 100] {
+            out.extend(ids(r.push(s, vec![s as u8])));
+        }
+        assert_eq!(out, vec![10, 11, 12, 13, 14, 15, 100, 101]);
+    }
+
+    /// Simula WinMM (consume un bloque por turno) y devuelve el retardo total en bloques.
+    struct Sim {
+        pacer: AudioPacer,
+        winmm: usize,
+    }
+
+    impl Sim {
+        fn arrive(&mut self, target: usize) {
+            if self.pacer.push(vec![0; PCM_BLOCK_BYTES], target, self.winmm).is_some() {
+                self.winmm += 1;
+            }
+        }
+        fn run(&mut self, turns: usize, target: usize) -> usize {
+            for _ in 0..turns {
+                self.arrive(target);
+                self.winmm = self.winmm.saturating_sub(1);
+            }
+            self.pacer.queue.len() + self.winmm
+        }
+    }
+
+    #[test]
+    fn pacer_removes_the_delay_left_by_a_network_stall() {
+        let mut s = Sim { pacer: AudioPacer::new(), winmm: 0 };
+        s.run(200, 4);
+        s.winmm = 1; // colchón normal
+        assert_eq!(s.run(200, 4), 5);
+        // Corte: WinMM se vacía y luego llegan 9 bloques de golpe
+        s.winmm = 0;
+        for _ in 0..9 {
+            s.arrive(4);
+        }
+        let right_after = s.pacer.queue.len() + s.winmm;
+        assert!(right_after >= 13, "{}", right_after);
+        let settled = s.run(100, 4);
+        assert!(settled <= 4 + AudioPacer::SLACK_BLOCKS, "quedó en {}", settled);
+    }
+
+    #[test]
+    fn pacer_keeps_a_cushion_the_network_really_uses() {
+        let mut s = Sim { pacer: AudioPacer::new(), winmm: 0 };
+        s.run(10, 4);
+        s.winmm = 5;
+        for _ in 0..40 {
+            s.run(20, 4);
+            // Cada medio segundo la red se atrasa 5 bloques y se recupera
+            s.winmm = 0;
+            for _ in 0..5 {
+                s.arrive(4);
+            }
+        }
+        assert!(s.winmm >= 4, "no debe recortar el colchón en uso: {}", s.winmm);
+    }
+
+    /// Dispositivo que necesita `need` bloques en cola: con menos, se corta un turno.
+    fn cuts_with_device(need: usize, seconds: usize) -> (usize, usize) {
+        let mut s = Sim { pacer: AudioPacer::new(), winmm: 0 };
+        let (mut early, mut late) = (0, 0);
+        for turn in 0..seconds * AudioPacer::WINDOW {
+            s.arrive(4);
+            if s.winmm >= need {
+                s.winmm -= 1;
+            } else if turn < 15 * AudioPacer::WINDOW {
+                early += 1;
+            } else {
+                late += 1;
+            }
+        }
+        (early, late)
+    }
+
+    #[test]
+    fn pacer_learns_the_cushion_a_slow_device_needs() {
+        for need in 1..=5 {
+            let (_, late) = cuts_with_device(need, 120);
+            assert_eq!(late, 0, "un dispositivo que necesita {} bloques sigue con cortes", need);
+        }
+    }
+
+    #[test]
+    fn pacer_still_recovers_from_occasional_stalls() {
+        let mut s = Sim { pacer: AudioPacer::new(), winmm: 0 };
+        s.run(200, 4);
+        for stall in 0..5 {
+            s.winmm = 0;
+            for _ in 0..10 {
+                s.arrive(4);
+            }
+            let settled = s.run(20 * AudioPacer::WINDOW, 4);
+            assert!(settled <= 4 + AudioPacer::SLACK_BLOCKS, "corte {}: quedó en {}", stall, settled);
+        }
+    }
+
+    #[test]
+    fn pacer_sync_changes_are_real_in_both_directions() {
+        let mut s = Sim { pacer: AudioPacer::new(), winmm: 0 };
+        s.run(50, 4);
+        s.winmm = 2;
+        let base = s.run(50, 4);
+        assert_eq!(s.run(50, 7), base + 3, "+3 bloques");
+        assert_eq!(s.run(50, 2), base - 2, "-2 bloques respecto del inicio");
+        assert_eq!(s.run(50, 0), base - 4, "retardo cero");
+        assert_eq!(s.run(50, 4), base, "vuelve al inicio");
+    }
+
+    #[test]
+    fn crossfade_starts_in_one_block_and_ends_in_the_other() {
+        let a: Vec<u8> = [1000i16; 8].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let b: Vec<u8> = [-3000i16; 8].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let m = crossfade_s16(a, &b);
+        let v: Vec<i16> = m.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect();
+        assert_eq!(v, vec![1000, 1000, 0, 0, -1000, -1000, -2000, -2000]);
     }
 }

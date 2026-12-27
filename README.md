@@ -61,7 +61,7 @@ Toda la pila de red, criptografía, decodificación de video, audio y ventana gr
 </table>
 
 ### Compatible con cualquier lenguaje de programación
-Al abrirse, **Umbral iPhone** expone una **API local HTTP/JSON** en `http://127.0.0.1:7200` (con CORS habilitado) para leer el estado en vivo, obtener el fotograma actual (`GET /api/frame.bmp`) y controlar cualquier función desde **Python, JavaScript, C#, Go, Java, C++, PowerShell o curl** sin instalar SDKs.  
+Al abrirse, **Umbral iPhone** expone una **API local HTTP/JSON** en `http://127.0.0.1:7200` (solo accesible desde tu propio PC) para leer el estado en vivo, obtener el fotograma actual (`GET /api/frame.bmp`) y controlar cualquier función desde **Python, JavaScript, C#, Go, Java, C++, PowerShell o curl** sin instalar SDKs.  
 👉 Consulta todos los endpoints y ejemplos listos para copiar en [**API.md**](API.md).
 
 ---
@@ -74,7 +74,7 @@ Al abrirse, **Umbral iPhone** expone una **API local HTTP/JSON** en `http://127.
 
 > [!NOTE]
 > **Sobre FairPlay (`/fp-setup`)**: este repositorio público contiene exclusivamente código original bajo licencia MIT y no distribuye tablas DRM propietarias de Apple. Para completar el handshake FairPlay de iOS, coloca tu biblioteca `fairplay.dll` compatible con la interfaz C documentada en [`fairplay_abi.h`](fairplay_abi.h) en la misma carpeta que `umbral-iphone.exe` (o indícala con `--fairplay ruta\a\fairplay.dll`).  
-> Para reproducir audio AAC-ELD en Windows, asegúrate de tener `ffmpeg` disponible en el `PATH`.
+> Para reproducir audio AAC-ELD en Windows, asegúrate de tener `ffmpeg.exe` en la misma carpeta que `umbral-iphone.exe` o disponible en el `PATH`.
 
 ---
 
@@ -112,13 +112,14 @@ flowchart LR
 
 | Módulo | Responsabilidad |
 | :--- | :--- |
-| [`src/mdns.rs`](src/mdns.rs) | Responder mDNS / DNS-SD (`_airplay._tcp` y `_raop._tcp`) con `SO_REUSEADDR` vía WinSock2 |
+| [`src/mdns.rs`](src/mdns.rs) | Responder mDNS / DNS-SD (`_airplay._tcp` y `_raop._tcp`) en todas las interfaces de red, con `SO_REUSEADDR` vía WinSock2 |
+| [`src/net.rs`](src/net.rs) | Espera de sockets con `WSAPoll`, lectura TCP sin pérdida de datos parciales y lista de interfaces IPv4 |
 | [`src/crypto.rs`](src/crypto.rs) | Implementación desde cero de **SHA-512, AES-128-CTR, AES-128-CBC, X25519 y Ed25519** (verificada con vectores NIST/RFC) |
 | [`src/bplist.rs`](src/bplist.rs) | Parser y serializador de **Apple Binary Plist (`bplist00`)** |
 | [`src/airplay.rs`](src/airplay.rs) | Servidor RTSP/HTTP AirPlay, negociación de streams y receptor TCP de video con recuperación automática |
 | [`src/fairplay.rs`](src/fairplay.rs) | Trait `FairPlayProvider` + cargador dinámico FFI de `fairplay.dll` ([`fairplay_abi.h`](fairplay_abi.h)) |
 | [`src/h264_mf.rs`](src/h264_mf.rs) | Decodificador H.264 de baja latencia vía COM FFI a Windows Media Foundation + conversión NV12 → BGRA |
-| [`src/audio.rs`](src/audio.rs) | Receptor UDP RTP de audio, jitter buffer, sincronización A/V y salida PCM vía `winmm.dll` |
+| [`src/audio.rs`](src/audio.rs) | Receptor UDP RTP de audio, jitter buffer, reenvío de paquetes perdidos, sincronización A/V y salida PCM vía `winmm.dll` |
 | [`src/win32_window.rs`](src/win32_window.rs) | Ventana frameless Windows 11, doble buffer, filtros HD, rotación, Modo Fantasma y barra flotante |
 | [`src/api.rs`](src/api.rs) | API local HTTP/JSON + exportación de frames BMP para integración desde cualquier lenguaje |
 | [`src/i18n.rs`](src/i18n.rs) | Detección automática de idioma de Windows (ES, EN, PT, FR, DE, IT, JA, ZH) |
@@ -138,6 +139,8 @@ cargo build --release
 ```
 
 El binario optimizado se genera en `target\release\umbral-iphone.exe`.
+
+Para correr también las pruebas que abren una ventana y puertos locales (las mismas del CI): `cargo test -- --include-ignored`.
 
 ### Opciones de línea de comandos
 

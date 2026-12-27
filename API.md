@@ -18,17 +18,25 @@ Cualquier programa en **Python, JavaScript/Node.js, C#, Go, Java, C++, PowerShel
 - `volume=0..100` — Ajusta el volumen local (`%`)
 - `mute=true|false|toggle` — Silencia o activa el audio
 - `pin=true|false|toggle` — Fijar siempre arriba
-- `ghost=true|false|toggle` — Modo Fantasma (atravesar clics)
+- `ghost=true|false|toggle` — Modo Fantasma (atravesar clics); al salir, la ventana recupera la opacidad y el "siempre arriba" que tenía
 - `opacity=90..255` — Opacidad de la ventana (`255` = 100%, `178` = 70%)
-- `rotate=0|90|180|270|left|right` — Rotación de pantalla
+- `rotate=0|90|180|270` — Fija la rotación en esos grados
+- `rotate=left|right` — Gira 90° más hacia ese lado
 - `mirror=true|false|toggle` — Espejo horizontal
 - `sharpen=true|false|toggle` — Filtro Nitidez HD
 - `brightness=-30..40` — Brillo (`%`)
 - `contrast=0..30` — Contraste (`%`)
 - `audio_delay=0..500` — Sincronización de audio en milisegundos
 - `screenshot=1` — Toma captura y la copia al portapapeles
-- `fullscreen=toggle` — Pantalla completa
+- `fullscreen=true|false|toggle` — Pantalla completa
 - `close=1` — Cierra Umbral iPhone
+
+La respuesta llega cuando los cambios ya se aplicaron: `status` trae el estado nuevo. Un parámetro desconocido o con un valor no válido (por ejemplo `pin=off`) se ignora y no suma en `applied`.
+
+### Quién puede usar la API
+- **Programas de este PC** (Python, C#, Go, curl, PowerShell...): sin restricciones.
+- **Páginas web servidas desde este PC** (`http://localhost:...` o `http://127.0.0.1:...`): permitidas, con CORS.
+- **Cualquier otra página web**: rechazada con `403`. Sin esta regla, un sitio cualquiera abierto en el navegador podría ver la pantalla del iPhone. Un `.html` abierto con doble clic (`file://`) también cuenta como externo: sírvelo con, por ejemplo, `python -m http.server`.
 
 ---
 
@@ -49,7 +57,7 @@ urllib.request.urlopen("http://127.0.0.1:7200/api/cmd?pin=true&sharpen=true&volu
 urllib.request.urlretrieve("http://127.0.0.1:7200/api/frame.bmp", "iphone.bmp")
 ```
 
-### JavaScript / Node.js / Navegador
+### JavaScript / Node.js / Navegador (página servida desde `localhost`)
 ```js
 const status = await fetch("http://127.0.0.1:7200/api/status").then(r => r.json());
 console.log(status);

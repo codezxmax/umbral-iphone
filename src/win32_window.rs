@@ -4,17 +4,21 @@
 //! - Escalado bilineal HD + Rotación 90° (`Q`/`E`) + Espejo (`H`) + Nitidez/Brillo/Contraste (`N`)
 //! - Modo Fantasma / Atravesar clics (`G` + hotkey global `Ctrl+Alt+G`)
 //! - Mini barra flotante auto-ocultable, captura al portapapeles (`S`), rueda = volumen, opacidad
+//! - Consciente de DPI por monitor: se dibuja en píxeles reales, sin el estirado borroso de Windows
 //! - Multi-idioma automático (8 idiomas) + persistencia automática en `umbral.ini`
 
 use crate::config::AppConfig;
 use crate::h264_mf::DecodedFrame;
-use crate::i18n::{tr, Lang};
-use std::ffi::c_void;
+use crate::i18n::{fill, tr, Lang, Strings};
+use std::ffi::{c_void, OsString};
 use std::fs;
-use std::path::PathBuf;
+use std::io::{self, Write};
+use std::net::Ipv4Addr;
+use std::os::windows::ffi::OsStringExt;
+use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const CS_HREDRAW: u32 = 0x0002;
@@ -28,12 +32,14 @@ const WS_THICKFRAME: u32 = 0x0004_0000;
 const WS_MINIMIZEBOX: u32 = 0x0002_0000;
 const WS_MAXIMIZEBOX: u32 = 0x0001_0000;
 const WS_VISIBLE: u32 = 0x1000_0000;
+const WS_POPUP_FRAMELESS: u32 = WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
 const LWA_ALPHA: u32 = 0x0000_0002;
 
 const SW_SHOW: i32 = 5;
 const SW_MINIMIZE: i32 = 6;
 
 const WM_DESTROY: u32 = 0x0002;
+const WM_SIZE: u32 = 0x0005;
 const WM_PAINT: u32 = 0x000F;
 const WM_ERASEBKGND: u32 = 0x0014;
 const WM_GETMINMAXINFO: u32 = 0x0024;
@@ -49,6 +55,8 @@ const WM_RBUTTONUP: u32 = 0x0205;
 const WM_MOUSEWHEEL: u32 = 0x020A;
 const WM_SIZING: u32 = 0x0214;
 const WM_HOTKEY: u32 = 0x0312;
+const WM_DPICHANGED: u32 = 0x02E0;
+const SIZE_RESTORED: usize = 0;
 
 const WM_APP_UPDATE_FRAME: u32 = 0x8000 + 1;
 const WM_APP_UPDATE_TITLE: u32 = 0x8000 + 2;
@@ -195,7 +203,7 @@ struct Point {
 }
 
 #[repr(C)]
-#[derive(Default, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy)]
 struct Rect {
     left: i32,
     top: i32,
@@ -267,12 +275,52 @@ struct MonitorInfo {
     dw_flags: u32,
 }
 
+#[repr(C)]
+struct WindowPlacement {
+    length: u32,
+    flags: u32,
+    show_cmd: u32,
+    pt_min_position: Point,
+    pt_max_position: Point,
+    rc_normal_position: Rect,
+}
+
 #[link(name = "kernel32")]
 extern "system" {
     fn GetModuleHandleW(lp_module_name: *const u16) -> isize;
+    fn GetProcAddress(h_module: isize, lp_proc_name: *const u8) -> *const c_void;
     fn GlobalAlloc(u_flags: u32, dw_bytes: usize) -> isize;
     fn GlobalLock(h_mem: isize) -> *mut u8;
     fn GlobalUnlock(h_mem: isize) -> i32;
+    fn GlobalFree(h_mem: isize) -> isize;
+}
+
+/// `KNOWNFOLDERID` (un GUID) de una carpeta del usuario.
+#[repr(C)]
+struct KnownFolderId(u32, u16, u16, [u8; 8]);
+
+// FOLDERID_Pictures = {33E28130-4E1E-4676-835A-98395C3BC3BB}
+const FOLDERID_PICTURES: KnownFolderId = KnownFolderId(
+    0x33E28130,
+    0x4E1E,
+    0x4676,
+    [0x83, 0x5A, 0x98, 0x39, 0x5C, 0x3B, 0xC3, 0xBB],
+);
+const KF_FLAG_DONT_VERIFY: u32 = 0x0000_4000;
+
+#[link(name = "shell32")]
+extern "system" {
+    fn SHGetKnownFolderPath(
+        rfid: *const KnownFolderId,
+        dw_flags: u32,
+        h_token: isize,
+        ppsz_path: *mut *mut u16,
+    ) -> i32;
+}
+
+#[link(name = "ole32")]
+extern "system" {
+    fn CoTaskMemFree(pv: *mut c_void);
 }
 
 #[link(name = "dwmapi")]
@@ -326,6 +374,13 @@ extern "system" {
     fn SetWindowLongW(hwnd: isize, n_index: i32, dw_new_long: i32) -> i32;
     fn MonitorFromWindow(hwnd: isize, dw_flags: u32) -> isize;
     fn GetMonitorInfoW(h_monitor: isize, lpmi: *mut MonitorInfo) -> i32;
+    fn MonitorFromRect(lprc: *const Rect, dw_flags: u32) -> isize;
+    fn IsIconic(hwnd: isize) -> i32;
+    fn IsZoomed(hwnd: isize) -> i32;
+    fn GetWindowPlacement(hwnd: isize, lpwndpl: *mut WindowPlacement) -> i32;
+    fn SetProcessDPIAware() -> i32;
+    fn GetDC(hwnd: isize) -> isize;
+    fn ReleaseDC(hwnd: isize, hdc: isize) -> i32;
     fn SetWindowPos(
         hwnd: isize,
         hwnd_insert_after: isize,
@@ -420,6 +475,7 @@ extern "system" {
         psz_face_name: *const u16,
     ) -> isize;
     fn SelectObject(hdc: isize, h: isize) -> isize;
+    fn GetDeviceCaps(hdc: isize, index: i32) -> i32;
 }
 
 fn to_wide(s: &str) -> Vec<u16> {
@@ -430,11 +486,121 @@ fn rgb(r: u8, g: u8, b: u8) -> u32 {
     (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
 }
 
+/// Función de `user32.dll` que puede no existir en versiones antiguas de Windows 10.
+unsafe fn user32_fn(name: &[u8]) -> *const c_void {
+    debug_assert!(name.ends_with(&[0]));
+    GetProcAddress(GetModuleHandleW(to_wide("user32.dll").as_ptr()), name.as_ptr())
+}
+
+/// Declara la app consciente de DPI por monitor. Debe llamarse antes de crear ventanas.
+///
+/// Sin esto, con la pantalla al 125 % o más Windows dibuja la ventana pequeña y la estira como una
+/// foto: el video se ve borroso.
+pub fn enable_dpi_awareness() {
+    const PER_MONITOR_AWARE_V2: isize = -4;
+    unsafe {
+        let p = user32_fn(b"SetProcessDpiAwarenessContext\0");
+        if !p.is_null() {
+            let set: unsafe extern "system" fn(isize) -> i32 = std::mem::transmute(p);
+            if set(PER_MONITOR_AWARE_V2) != 0 {
+                return;
+            }
+        }
+        SetProcessDPIAware();
+    }
+}
+
+fn system_dpi() -> u32 {
+    const LOGPIXELSX: i32 = 88;
+    unsafe {
+        let dc = GetDC(0);
+        let dpi = GetDeviceCaps(dc, LOGPIXELSX);
+        ReleaseDC(0, dc);
+        if dpi > 0 { dpi as u32 } else { 96 }
+    }
+}
+
+fn window_dpi(hwnd: isize) -> u32 {
+    unsafe {
+        let p = user32_fn(b"GetDpiForWindow\0");
+        if !p.is_null() {
+            let get: unsafe extern "system" fn(isize) -> u32 = std::mem::transmute(p);
+            let dpi = get(hwnd);
+            if dpi > 0 {
+                return dpi;
+            }
+        }
+    }
+    system_dpi()
+}
+
+/// Escala una medida entre dos DPI, redondeando. Con DPI iguales devuelve `v` intacto.
+fn scale_dpi(v: i32, to: u32, from: u32) -> i32 {
+    let (v, to, from) = (v as i64, to as i64, from.max(1) as i64);
+    let half = if v < 0 { -from / 2 } else { from / 2 };
+    ((v * to + half) / from) as i32
+}
+
+unsafe fn monitor_info(monitor: isize) -> Option<MonitorInfo> {
+    let mut mi = MonitorInfo {
+        cb_size: std::mem::size_of::<MonitorInfo>() as u32,
+        rc_monitor: Rect::default(),
+        rc_work: Rect::default(),
+        dw_flags: 0,
+    };
+    (GetMonitorInfoW(monitor, &mut mi) != 0).then_some(mi)
+}
+
+/// Rectángulo de la ventana en estado normal, aunque ahora esté minimizada o maximizada.
+unsafe fn normal_window_rect(hwnd: isize) -> Option<Rect> {
+    if IsIconic(hwnd) == 0 && IsZoomed(hwnd) == 0 {
+        let mut r = Rect::default();
+        return (GetWindowRect(hwnd, &mut r) != 0).then_some(r);
+    }
+    let mut wp = std::mem::zeroed::<WindowPlacement>();
+    wp.length = std::mem::size_of::<WindowPlacement>() as u32;
+    if GetWindowPlacement(hwnd, &mut wp) == 0 {
+        return None;
+    }
+    // `rcNormalPosition` es relativo al área de trabajo (importa si la barra de tareas está
+    // arriba o a la izquierda).
+    let mut r = wp.rc_normal_position;
+    if let Some(mi) = monitor_info(MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST)) {
+        let (dx, dy) = (mi.rc_work.left - mi.rc_monitor.left, mi.rc_work.top - mi.rc_monitor.top);
+        r = Rect { left: r.left + dx, top: r.top + dy, right: r.right + dx, bottom: r.bottom + dy };
+    }
+    Some(r)
+}
+
+/// Si la ventana no asoma lo suficiente en ninguna pantalla (monitor desconectado, posición dañada),
+/// la centra en la más cercana.
+fn keep_on_screen(r: Rect, work: Rect) -> Rect {
+    let (w, h) = (r.right - r.left, r.bottom - r.top);
+    let shown_w = r.right.min(work.right) - r.left.max(work.left);
+    let shown_h = r.bottom.min(work.bottom) - r.top.max(work.top);
+    if shown_w >= 80.min(w) && shown_h >= 80.min(h) {
+        return r;
+    }
+    let left = work.left + ((work.right - work.left - w) / 2).max(0);
+    let top = work.top + ((work.bottom - work.top - h) / 2).max(0);
+    Rect { left, top, right: left + w, bottom: top + h }
+}
+
 #[derive(Default)]
 struct FullscreenState {
     active: bool,
     saved_style: i32,
     saved_rect: Rect,
+    /// Rectángulo en estado normal (distinto de `saved_rect` si estaba maximizada).
+    normal_rect: Rect,
+}
+
+/// Lo que el Modo Fantasma cambió por su cuenta al activarse, para deshacerlo al salir.
+/// Si mientras tanto el usuario ajusta ese mismo valor, deja de estar aquí: manda su elección.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct GhostUndo {
+    unpin: bool,
+    opacity: Option<u8>,
 }
 
 struct ToastState {
@@ -451,11 +617,13 @@ struct OverlayButtons {
     btn_close: Rect,
 }
 
-fn compute_overlay_buttons(cw: i32) -> OverlayButtons {
-    let bar_h = 30;
-    let bar_w = (cw - 24).clamp(132, 224);
+fn compute_overlay_buttons(cw: i32, dpi: u32) -> OverlayButtons {
+    let z = |v: i32| scale_dpi(v, dpi, 96);
+    let bar_h = z(30);
+    let bar_w = (cw - z(24)).clamp(z(132), z(224));
     let x0 = (cw - bar_w) / 2;
-    let y0 = 10;
+    let y0 = z(10);
+    let (g2, g3) = (z(2), z(3));
     let bar = Rect {
         left: x0,
         top: y0,
@@ -466,45 +634,74 @@ fn compute_overlay_buttons(cw: i32) -> OverlayButtons {
     OverlayButtons {
         bar,
         btn_pin: Rect {
-            left: x0 + 3,
-            top: y0 + 3,
-            right: x0 + bw - 2,
-            bottom: y0 + bar_h - 3,
+            left: x0 + g3,
+            top: y0 + g3,
+            right: x0 + bw - g2,
+            bottom: y0 + bar_h - g3,
         },
         btn_cap: Rect {
-            left: x0 + bw + 2,
-            top: y0 + 3,
-            right: x0 + bw * 2 - 2,
-            bottom: y0 + bar_h - 3,
+            left: x0 + bw + g2,
+            top: y0 + g3,
+            right: x0 + bw * 2 - g2,
+            bottom: y0 + bar_h - g3,
         },
         btn_mute: Rect {
-            left: x0 + bw * 2 + 2,
-            top: y0 + 3,
-            right: x0 + bw * 3 - 2,
-            bottom: y0 + bar_h - 3,
+            left: x0 + bw * 2 + g2,
+            top: y0 + g3,
+            right: x0 + bw * 3 - g2,
+            bottom: y0 + bar_h - g3,
         },
         btn_close: Rect {
-            left: x0 + bw * 3 + 2,
-            top: y0 + 3,
-            right: x0 + bar_w - 3,
-            bottom: y0 + bar_h - 3,
+            left: x0 + bw * 3 + g2,
+            top: y0 + g3,
+            right: x0 + bar_w - g3,
+            bottom: y0 + bar_h - g3,
         },
     }
 }
 
+/// Valor pedido para una opción de encendido/apagado.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Switch {
+    On,
+    Off,
+    Toggle,
+}
+
+impl Switch {
+    /// `true` si, partiendo de `current`, hay que cambiar la opción.
+    fn changes(self, current: bool) -> bool {
+        match self {
+            Switch::On => !current,
+            Switch::Off => current,
+            Switch::Toggle => true,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
 pub enum ApiCommand {
-    Pin(Option<bool>),
-    Ghost(Option<bool>),
-    Fullscreen,
+    Pin(Switch),
+    Ghost(Switch),
+    Fullscreen(Switch),
     Opacity(u8),
     RotateDelta(i32),
     SetRotation(u8),
-    Mirror(Option<bool>),
-    Sharpen(Option<bool>),
+    Mirror(Switch),
+    Sharpen(Switch),
     SetBrightness(i32),
     SetContrast(i32),
     Screenshot,
     Close,
+}
+
+/// Comandos de la API que esperan al hilo de la ventana.
+#[derive(Default)]
+struct ApiQueue {
+    pending: Vec<ApiCommand>,
+    /// Total de comandos encolados y atendidos, para que la API sepa cuándo terminó el suyo.
+    queued: u64,
+    done: u64,
 }
 
 pub struct UiSnapshot {
@@ -526,8 +723,54 @@ pub struct UiSnapshot {
     pub lang_code: &'static str,
 }
 
+/// Problema que se muestra en la pantalla de espera hasta que se resuelva.
+/// Los textos que lleva dentro son solo el detalle técnico; la explicación sale de `i18n`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Issue {
+    NoFairplay,
+    NoFfmpeg,
+    /// `fairplay.dll` falló durante una sesión: se olvida en cuanto vuelve a haber video.
+    FairplaySession(String),
+    /// `fairplay.dll` existe pero no se pudo cargar.
+    FairplayLoad(String),
+    Decoder(String),
+    Discovery(String),
+    Port(u16, String),
+}
+
+impl Issue {
+    /// Impide funcionar hasta reiniciar: ningún aviso posterior debe taparlo.
+    fn is_fatal(&self) -> bool {
+        matches!(
+            self,
+            Issue::FairplayLoad(_) | Issue::Decoder(_) | Issue::Discovery(_) | Issue::Port(..)
+        )
+    }
+
+    fn text(&self, s: &Strings) -> String {
+        match self {
+            Issue::NoFairplay => s.no_fairplay.to_string(),
+            Issue::NoFfmpeg => s.no_ffmpeg.to_string(),
+            Issue::FairplaySession(e) | Issue::FairplayLoad(e) => fill(s.err_fairplay, &[e]),
+            Issue::Decoder(e) => fill(s.err_decoder, &[e]),
+            Issue::Discovery(e) => fill(s.err_discovery, &[e]),
+            Issue::Port(port, e) => fill(s.err_port, &[&port.to_string(), e]),
+        }
+    }
+}
+
+/// Avance de una conexión, para el texto de estado y el título de la ventana.
+pub enum Progress {
+    Connected(String),
+    Verified,
+    Receiving,
+}
+
 pub struct SharedUiState {
-    pub display_banner: String,
+    service_name: Arc<Mutex<String>>,
+    local_ip: Mutex<Option<Ipv4Addr>>,
+    issue: Mutex<Option<Issue>>,
+    dpi: AtomicU32,
     pub status_text: Mutex<String>,
     pub window_title: Mutex<String>,
     pub latest_frame: Mutex<Option<Arc<DecodedFrame>>>,
@@ -553,13 +796,18 @@ pub struct SharedUiState {
     pub muted: Arc<AtomicBool>,
     overlay_visible: AtomicBool,
     toast: Mutex<Option<ToastState>>,
-    api_queue: Mutex<Vec<ApiCommand>>,
+    ghost_undo: Mutex<GhostUndo>,
+    /// La proporción del video cambió mientras la ventana no se podía ajustar.
+    fit_pending: AtomicBool,
+    api_queue: Mutex<ApiQueue>,
+    api_done: Condvar,
     initial_cfg: AppConfig,
 }
 
 impl SharedUiState {
     pub fn new(
-        display_banner: String,
+        service_name: Arc<Mutex<String>>,
+        local_ip: Option<Ipv4Addr>,
         running: Arc<AtomicBool>,
         audio_delay_ms: Arc<AtomicU32>,
         local_volume_pct: Arc<AtomicU32>,
@@ -569,7 +817,10 @@ impl SharedUiState {
         let default_aspect: f32 = (cfg.width as f32 / cfg.height.max(1) as f32).clamp(0.3, 2.5);
         let init_status = tr(cfg.lang).waiting_status.to_string();
         Arc::new(Self {
-            display_banner,
+            service_name,
+            local_ip: Mutex::new(local_ip),
+            issue: Mutex::new(None),
+            dpi: AtomicU32::new(96),
             status_text: Mutex::new(init_status),
             window_title: Mutex::new("Umbral iPhone".to_string()),
             latest_frame: Mutex::new(None),
@@ -595,9 +846,109 @@ impl SharedUiState {
             muted,
             overlay_visible: AtomicBool::new(false),
             toast: Mutex::new(None),
-            api_queue: Mutex::new(Vec::new()),
+            ghost_undo: Mutex::new(GhostUndo::default()),
+            fit_pending: AtomicBool::new(false),
+            api_queue: Mutex::new(ApiQueue::default()),
+            api_done: Condvar::new(),
             initial_cfg: cfg,
         })
+    }
+
+    fn dpi(&self) -> u32 {
+        self.dpi.load(Ordering::Relaxed)
+    }
+
+    pub fn service_name(&self) -> String {
+        self.service_name.lock().map(|n| n.clone()).unwrap_or_default()
+    }
+
+    pub fn local_ip(&self) -> Option<Ipv4Addr> {
+        self.local_ip.lock().ok().and_then(|ip| *ip)
+    }
+
+    pub fn set_local_ip(&self, ip: Option<Ipv4Addr>) {
+        if let Ok(mut slot) = self.local_ip.lock() {
+            *slot = ip;
+        }
+        self.refresh();
+    }
+
+    /// Redibuja la ventana (por ejemplo, si cambió el nombre o la IP que muestra).
+    pub fn refresh(&self) {
+        self.notify_redraw();
+    }
+
+    fn display_banner(&self) -> String {
+        match self.local_ip() {
+            Some(ip) => format!("{}  ({})", self.service_name(), ip),
+            None => format!("{}  ({})", self.service_name(), tr(self.lang()).no_network),
+        }
+    }
+
+    /// Registra un problema para que siga a la vista aunque el iPhone se desconecte.
+    /// No reemplaza uno más importante.
+    pub fn report_issue(&self, issue: Issue) {
+        if let Ok(mut slot) = self.issue.lock() {
+            let keep = match &*slot {
+                Some(Issue::NoFairplay) => !issue.is_fatal(),
+                Some(current) => current.is_fatal(),
+                None => false,
+            };
+            if !keep {
+                *slot = Some(issue);
+            }
+        }
+        self.show_idle_status();
+    }
+
+    /// Hay video: cualquier error previo de la sesión ya no aplica.
+    pub fn clear_session_issue(&self) {
+        if let Ok(mut slot) = self.issue.lock() {
+            if matches!(*slot, Some(Issue::FairplaySession(_))) {
+                *slot = None;
+            }
+        }
+    }
+
+    /// Estado en reposo: el problema pendiente o "esperando iPhone".
+    fn show_idle_status(&self) {
+        let s = tr(self.lang());
+        let issue = self.issue.lock().ok().and_then(|i| i.clone());
+        self.set_status(issue.map_or(s.waiting_status.to_string(), |i| i.text(s)));
+    }
+
+    /// Vuelve al reposo: texto de estado y título.
+    pub fn show_idle(&self) {
+        self.show_idle_status();
+        let pending_issue = self.issue.lock().is_ok_and(|i| i.is_some());
+        self.set_title_suffix(if pending_issue { "" } else { tr(self.lang()).title_ready });
+    }
+
+    pub fn show_progress(&self, progress: Progress) {
+        let s = tr(self.lang());
+        match progress {
+            Progress::Connected(peer) => {
+                self.set_status(fill(s.st_connected, &[&peer]));
+                self.set_title_suffix(s.title_auth);
+            }
+            Progress::Verified => self.set_status(s.st_verified),
+            Progress::Receiving => {
+                // Si FairPlay falló no llegará ninguna imagen: dejar el motivo a la vista
+                let failed = self
+                    .issue
+                    .lock()
+                    .is_ok_and(|i| matches!(*i, Some(Issue::FairplaySession(_))));
+                if !failed {
+                    self.set_status(s.st_receiving);
+                }
+            }
+        }
+    }
+
+    /// `fairplay.dll` falta o respondió con error al iPhone.
+    pub fn show_fairplay_failure(&self, detail: String) {
+        self.report_issue(Issue::FairplaySession(detail));
+        self.set_title_suffix(tr(self.lang()).title_fairplay);
     }
 
     pub fn set_fps(&self, fps: u32) {
@@ -618,7 +969,8 @@ impl SharedUiState {
 
     pub fn send_api_command(&self, cmd: ApiCommand) {
         if let Ok(mut q) = self.api_queue.lock() {
-            q.push(cmd);
+            q.pending.push(cmd);
+            q.queued += 1;
         }
         let hwnd = self.hwnd.load(Ordering::Relaxed);
         if hwnd != 0 {
@@ -626,6 +978,35 @@ impl SharedUiState {
                 PostMessageW(hwnd, WM_APP_API_CMD, 0, 0);
             }
         }
+    }
+
+    /// Espera a que la ventana aplique los comandos ya enviados, para responder con el estado real.
+    ///
+    /// Se usa `PostMessageW` + esta espera, y no `SendMessageW`, porque un mensaje enviado puede
+    /// colarse en medio de otra operación de la ventana (por ejemplo, al entrar a pantalla completa).
+    pub fn wait_api_commands(&self, timeout: Duration) {
+        if self.hwnd.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        if let Ok(q) = self.api_queue.lock() {
+            let goal = q.queued;
+            let _ = self.api_done.wait_timeout_while(q, timeout, |q| q.done < goal);
+        }
+    }
+
+    /// Entrega los comandos pendientes y el total hasta el que llegan.
+    fn take_api_commands(&self) -> (Vec<ApiCommand>, u64) {
+        match self.api_queue.lock() {
+            Ok(mut q) => (std::mem::take(&mut q.pending), q.queued),
+            Err(_) => (Vec::new(), 0),
+        }
+    }
+
+    fn api_commands_done(&self, up_to: u64) {
+        if let Ok(mut q) = self.api_queue.lock() {
+            q.done = q.done.max(up_to);
+        }
+        self.api_done.notify_all();
     }
 
     pub fn snapshot(&self) -> UiSnapshot {
@@ -704,9 +1085,13 @@ impl SharedUiState {
         self.notify_redraw();
     }
 
-    pub fn set_title(&self, title: impl Into<String>) {
+    /// Título de la ventana: `Umbral iPhone — <suffix>`, o solo el nombre si va vacío.
+    pub fn set_title_suffix(&self, suffix: &str) {
         if let Ok(mut t) = self.window_title.lock() {
-            *t = title.into();
+            *t = match suffix {
+                "" => "Umbral iPhone".to_string(),
+                _ => format!("Umbral iPhone — {}", suffix),
+            };
         }
         let hwnd = self.hwnd.load(Ordering::Relaxed);
         if hwnd != 0 {
@@ -717,13 +1102,24 @@ impl SharedUiState {
     }
 
     pub fn show_toast(&self, text: impl Into<String>) {
+        self.show_toast_for(text, Duration::from_millis(1600));
+    }
+
+    fn show_toast_for(&self, text: impl Into<String>, time: Duration) {
         if let Ok(mut t) = self.toast.lock() {
             *t = Some(ToastState {
                 text: text.into(),
-                expires_at: Instant::now() + Duration::from_millis(1600),
+                expires_at: Instant::now() + time,
             });
         }
         self.notify_redraw();
+    }
+
+    /// Aviso sobre el video cuando la sesión quedó sin sonido.
+    pub fn warn_no_audio(&self, missing_ffmpeg: bool) {
+        let s = tr(self.lang());
+        let text = if missing_ffmpeg { s.toast_no_ffmpeg } else { s.toast_no_audio };
+        self.show_toast_for(text, Duration::from_secs(6));
     }
 
     fn effective_aspect_for(&self, w: u32, h: u32) -> f32 {
@@ -735,7 +1131,9 @@ impl SharedUiState {
         }
     }
 
-    pub fn push_frame(&self, frame: DecodedFrame) {
+    /// Publica un cuadro nuevo. Devuelve la memoria del anterior si ya nadie lo está usando.
+    pub fn push_frame(&self, frame: DecodedFrame) -> Option<Vec<u8>> {
+        let mut recycled = None;
         let w = frame.width;
         let h = frame.height;
         if w > 0 && h > 0 {
@@ -753,9 +1151,11 @@ impl SharedUiState {
                 false
             };
 
-            if let Ok(mut slot) = self.latest_frame.lock() {
-                *slot = Some(Arc::new(frame));
-            }
+            let previous = match self.latest_frame.lock() {
+                Ok(mut slot) => slot.replace(Arc::new(frame)),
+                Err(_) => None,
+            };
+            recycled = previous.and_then(|f| Arc::try_unwrap(f).ok()).map(|f| f.bgra);
             if dims_changed {
                 let hwnd = self.hwnd.load(Ordering::Relaxed);
                 if hwnd != 0 {
@@ -766,9 +1166,11 @@ impl SharedUiState {
             }
             self.notify_redraw();
         }
+        recycled
     }
 
     pub fn clear_frame(&self) {
+        self.set_fps(0);
         if let Ok(mut slot) = self.latest_frame.lock() {
             *slot = None;
         }
@@ -889,25 +1291,25 @@ impl SharedUiState {
     pub fn set_lang(&self, hwnd: isize, lang: Lang) {
         self.lang.store(lang.to_u8(), Ordering::Relaxed);
         if self.latest_frame.lock().ok().and_then(|g| g.clone()).is_none() {
-            self.set_status(tr(lang).waiting_status);
+            self.show_idle();
         }
         self.show_toast(lang.display_name());
         self.save_config(hwnd);
     }
 
     pub fn save_config(&self, hwnd: isize) {
-        let mut r = Rect::default();
-        let (x, y, w, h) = unsafe {
+        let normal = if hwnd != 0 { unsafe { normal_window_rect(hwnd) } } else { None };
+        let (x, y, w, h) = {
             let is_fs = self.fullscreen.lock().map(|f| f.active).unwrap_or(false);
             if is_fs {
-                let fs = self.fullscreen.lock().unwrap();
+                let r = self.fullscreen.lock().map(|f| f.normal_rect).unwrap_or_default();
                 (
-                    fs.saved_rect.left,
-                    fs.saved_rect.top,
-                    (fs.saved_rect.right - fs.saved_rect.left).max(140),
-                    (fs.saved_rect.bottom - fs.saved_rect.top).max(240),
+                    r.left,
+                    r.top,
+                    (r.right - r.left).max(140),
+                    (r.bottom - r.top).max(240),
                 )
-            } else if hwnd != 0 && GetWindowRect(hwnd, &mut r) != 0 {
+            } else if let Some(r) = normal {
                 (
                     r.left,
                     r.top,
@@ -924,14 +1326,16 @@ impl SharedUiState {
             }
         };
 
+        // Lo que forzó el Modo Fantasma es temporal: se guarda la preferencia del usuario
+        let undo = self.ghost_undo();
         let cfg = AppConfig {
             x,
             y,
             width: w,
             height: h,
             audio_delay_ms: self.audio_delay_ms.load(Ordering::Relaxed),
-            always_on_top: self.always_on_top.load(Ordering::Relaxed),
-            opacity: self.opacity.load(Ordering::Relaxed),
+            always_on_top: self.always_on_top.load(Ordering::Relaxed) && !undo.unpin,
+            opacity: undo.opacity.unwrap_or(self.opacity.load(Ordering::Relaxed)),
             volume_pct: self.local_volume_pct.load(Ordering::Relaxed),
             muted: self.muted.load(Ordering::Relaxed),
             sharpen: self.sharpen.load(Ordering::Relaxed),
@@ -940,8 +1344,19 @@ impl SharedUiState {
             rotation: self.rotation.load(Ordering::Relaxed),
             mirror_h: self.mirror_h.load(Ordering::Relaxed),
             lang: self.lang(),
+            dpi: Some(self.dpi()),
         };
         cfg.save();
+    }
+
+    fn ghost_undo(&self) -> GhostUndo {
+        self.ghost_undo.lock().map(|u| *u).unwrap_or_default()
+    }
+
+    fn update_ghost_undo(&self, change: impl FnOnce(&mut GhostUndo)) {
+        if let Ok(mut u) = self.ghost_undo.lock() {
+            change(&mut u);
+        }
     }
 
     fn current_aspect(&self) -> f64 {
@@ -984,17 +1399,32 @@ unsafe fn toggle_ghost_mode(hwnd: isize, state: &SharedUiState) {
     let s = tr(state.lang());
     if next {
         // Activar siempre arriba automáticamente y bajar opacidad si está en 100%
-        if !state.always_on_top.load(Ordering::Relaxed) {
-            state.always_on_top.store(true, Ordering::Relaxed);
+        let mut undo = GhostUndo::default();
+        if !state.always_on_top.swap(true, Ordering::Relaxed) {
+            undo.unpin = true;
             SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
         }
-        if state.opacity.load(Ordering::Relaxed) >= 245 {
+        let opacity = state.opacity.load(Ordering::Relaxed);
+        if opacity >= 245 {
+            undo.opacity = Some(opacity);
             state.opacity.store(178, Ordering::Relaxed);
             SetLayeredWindowAttributes(hwnd, 0, 178, LWA_ALPHA);
         }
+        state.update_ghost_undo(|u| *u = undo);
         state.overlay_visible.store(false, Ordering::Relaxed);
         state.show_toast(s.toast_ghost_on);
     } else {
+        // Dejar la ventana como estaba antes de activarlo
+        let undo = state.ghost_undo();
+        state.update_ghost_undo(|u| *u = GhostUndo::default());
+        if undo.unpin {
+            state.always_on_top.store(false, Ordering::Relaxed);
+            SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+        }
+        if let Some(opacity) = undo.opacity {
+            state.opacity.store(opacity, Ordering::Relaxed);
+            SetLayeredWindowAttributes(hwnd, 0, opacity, LWA_ALPHA);
+        }
         state.show_toast(s.toast_ghost_off);
     }
     SetWindowPos(
@@ -1006,6 +1436,82 @@ unsafe fn toggle_ghost_mode(hwnd: isize, state: &SharedUiState) {
         0,
         SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED,
     );
+}
+
+/// Carpeta *Imágenes* real del usuario. Windows puede haberla movido (OneDrive, otro disco), así que
+/// no se puede suponer `%USERPROFILE%\Pictures`.
+fn pictures_dir() -> Option<PathBuf> {
+    unsafe {
+        let mut raw: *mut u16 = null_mut();
+        let hr = SHGetKnownFolderPath(&FOLDERID_PICTURES, KF_FLAG_DONT_VERIFY, 0, &mut raw);
+        let path = (hr >= 0 && !raw.is_null()).then(|| {
+            let len = (0..).take_while(|&i| *raw.add(i) != 0).count();
+            PathBuf::from(OsString::from_wide(std::slice::from_raw_parts(raw, len)))
+        });
+        CoTaskMemFree(raw as *mut c_void);
+        path.or_else(|| std::env::var_os("USERPROFILE").map(|p| PathBuf::from(p).join("Pictures")))
+    }
+}
+
+/// Guarda un DIB como `captura_<fecha>.bmp` en `dir`, sin pisar otra captura del mismo segundo.
+fn save_bmp(dir: &Path, dib: &[u8]) -> io::Result<PathBuf> {
+    fs::create_dir_all(dir)?;
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut copy = 1u32;
+    let (path, mut file) = loop {
+        let name = match copy {
+            1 => format!("captura_{}.bmp", ts),
+            n => format!("captura_{}_{}.bmp", ts, n),
+        };
+        let path = dir.join(name);
+        match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(f) => break (path, f),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && copy < 1000 => copy += 1,
+            Err(e) => return Err(e),
+        }
+    };
+
+    let pixel_offset = 14 + std::mem::size_of::<BitmapInfoHeader>() as u32;
+    let mut header = Vec::with_capacity(14);
+    header.extend_from_slice(b"BM");
+    header.extend_from_slice(&(14 + dib.len() as u32).to_le_bytes());
+    header.extend_from_slice(&0u32.to_le_bytes());
+    header.extend_from_slice(&pixel_offset.to_le_bytes());
+    let written = file.write_all(&header).and_then(|_| file.write_all(dib));
+    if let Err(e) = written {
+        // Disco lleno, unidad desconectada...: no dejar una imagen a medias
+        drop(file);
+        let _ = fs::remove_file(&path);
+        return Err(e);
+    }
+    Ok(path)
+}
+
+/// Copia un DIB al portapapeles.
+unsafe fn copy_to_clipboard(hwnd: isize, dib: &[u8]) -> bool {
+    if OpenClipboard(hwnd) == 0 {
+        return false;
+    }
+    EmptyClipboard();
+    let mut copied = false;
+    let h_mem = GlobalAlloc(GMEM_MOVEABLE, dib.len());
+    if h_mem != 0 {
+        let ptr = GlobalLock(h_mem);
+        if !ptr.is_null() {
+            std::ptr::copy_nonoverlapping(dib.as_ptr(), ptr, dib.len());
+            GlobalUnlock(h_mem);
+            copied = SetClipboardData(CF_DIB, h_mem) != 0;
+        }
+        if !copied {
+            // Solo pasa a ser de Windows si el portapapeles lo aceptó
+            GlobalFree(h_mem);
+        }
+    }
+    CloseClipboard();
+    copied
 }
 
 unsafe fn capture_screenshot(hwnd: isize, state: &SharedUiState) {
@@ -1046,51 +1552,25 @@ unsafe fn capture_screenshot(hwnd: isize, state: &SharedUiState) {
         dib.extend_from_slice(row);
     }
 
-    let mut copied = false;
-    if OpenClipboard(hwnd) != 0 {
-        EmptyClipboard();
-        let h_mem = GlobalAlloc(GMEM_MOVEABLE, dib.len());
-        if h_mem != 0 {
-            let ptr = GlobalLock(h_mem);
-            if !ptr.is_null() {
-                std::ptr::copy_nonoverlapping(dib.as_ptr(), ptr, dib.len());
-                GlobalUnlock(h_mem);
-                if SetClipboardData(CF_DIB, h_mem) != 0 {
-                    copied = true;
-                }
-            }
-        }
-        CloseClipboard();
+    let copied = copy_to_clipboard(hwnd, &dib);
+    let saved = match pictures_dir() {
+        Some(dir) => save_bmp(&dir.join("Umbral iPhone"), &dib),
+        None => Err(io::Error::from(io::ErrorKind::NotFound)),
+    };
+    if let Err(e) = &saved {
+        eprintln!("[Captura] No se pudo guardar: {}", e);
     }
 
-    if let Ok(profile) = std::env::var("USERPROFILE") {
-        let dir = PathBuf::from(profile).join("Pictures").join("Umbral iPhone");
-        if fs::create_dir_all(&dir).is_ok() {
-            let ts = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            let file_path = dir.join(format!("captura_{}.bmp", ts));
-            let file_size = (14 + dib.len()) as u32;
-            let pixel_offset = (14 + hdr_size) as u32;
-            let mut bmp = Vec::with_capacity(file_size as usize);
-            bmp.extend_from_slice(b"BM");
-            bmp.extend_from_slice(&file_size.to_le_bytes());
-            bmp.extend_from_slice(&0u32.to_le_bytes());
-            bmp.extend_from_slice(&pixel_offset.to_le_bytes());
-            bmp.extend_from_slice(&dib);
-            let _ = fs::write(file_path, bmp);
-        }
-    }
-
-    state.show_toast(if copied {
-        s.toast_cap_copied
-    } else {
-        s.toast_cap_saved
+    state.show_toast(match (copied, saved.is_ok()) {
+        (true, true) => s.toast_cap_copied,
+        (false, true) => s.toast_cap_saved,
+        (true, false) => s.toast_cap_not_saved,
+        (false, false) => s.toast_cap_failed,
     });
 }
 
 unsafe fn set_opacity(hwnd: isize, state: &SharedUiState, alpha: u8) {
+    state.update_ghost_undo(|u| u.opacity = None);
     state.opacity.store(alpha, Ordering::Relaxed);
     SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA);
     let pct = ((alpha as u32 * 100) + 127) / 255;
@@ -1135,15 +1615,20 @@ pub fn run_window_loop(state: Arc<SharedUiState>) -> Result<(), String> {
         }
 
         let cfg = &state.initial_cfg;
+        // Un umbral.ini de versiones anteriores guardó píxeles virtuales de 96 DPI
+        let k = if cfg.dpi.is_none() { system_dpi() } else { 96 };
+        let (x, y) = (scale_dpi(cfg.x, k, 96), scale_dpi(cfg.y, k, 96));
+        let (w, h) = (scale_dpi(cfg.width, k, 96), scale_dpi(cfg.height, k, 96));
+        // Se crea oculta para ajustar tamaño y posición antes de mostrarla
         let hwnd = CreateWindowExW(
             WS_EX_LAYERED,
             class_name.as_ptr(),
             title.as_ptr(),
-            WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_VISIBLE,
-            cfg.x,
-            cfg.y,
-            cfg.width,
-            cfg.height,
+            WS_POPUP_FRAMELESS,
+            x,
+            y,
+            w,
+            h,
             0,
             0,
             h_instance,
@@ -1154,6 +1639,28 @@ pub fn run_window_loop(state: Arc<SharedUiState>) -> Result<(), String> {
             DeleteObject(bg_brush);
             return Err("CreateWindowExW falló".into());
         }
+
+        let dpi = window_dpi(hwnd);
+        state.dpi.store(dpi, Ordering::Relaxed);
+        let saved_dpi = cfg.dpi.unwrap_or(k);
+        let mut r = Rect {
+            left: x,
+            top: y,
+            right: x + scale_dpi(w, dpi, saved_dpi),
+            bottom: y + scale_dpi(h, dpi, saved_dpi),
+        };
+        if let Some(mi) = monitor_info(MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST)) {
+            r = keep_on_screen(r, mi.rc_work);
+        }
+        SetWindowPos(
+            hwnd,
+            0,
+            r.left,
+            r.top,
+            r.right - r.left,
+            r.bottom - r.top,
+            SWP_NOZORDER | SWP_NOOWNERZORDER,
+        );
 
         SetLayeredWindowAttributes(hwnd, 0, cfg.opacity, LWA_ALPHA);
         if cfg.always_on_top {
@@ -1197,6 +1704,8 @@ pub fn run_window_loop(state: Arc<SharedUiState>) -> Result<(), String> {
         SetTimer(hwnd, TIMER_UI_POLL, 120, null());
 
         state.hwnd.store(hwnd, Ordering::Relaxed);
+        // Atender lo que la API haya recibido antes de que existiera la ventana
+        PostMessageW(hwnd, WM_APP_API_CMD, 0, 0);
         ShowWindow(hwnd, SW_SHOW);
         UpdateWindow(hwnd);
 
@@ -1220,7 +1729,9 @@ pub fn run_window_loop(state: Arc<SharedUiState>) -> Result<(), String> {
 
 unsafe fn fit_window_to_aspect(hwnd: isize, state: &SharedUiState) {
     let is_fs = state.fullscreen.lock().map(|f| f.active).unwrap_or(false);
-    if is_fs {
+    if is_fs || IsIconic(hwnd) != 0 || IsZoomed(hwnd) != 0 {
+        // Ahora no se puede cambiar su tamaño: se hará cuando vuelva a su estado normal
+        state.fit_pending.store(true, Ordering::Relaxed);
         return;
     }
     let mut r = Rect::default();
@@ -1228,8 +1739,9 @@ unsafe fn fit_window_to_aspect(hwnd: isize, state: &SharedUiState) {
         return;
     }
     let aspect = state.current_aspect();
-    let cur_h = (r.bottom - r.top).max(240);
-    let mut new_w = ((cur_h as f64 * aspect).round() as i32).max(140);
+    let min_side = scale_dpi(140, state.dpi(), 96);
+    let cur_h = (r.bottom - r.top).max(scale_dpi(240, state.dpi(), 96));
+    let mut new_w = ((cur_h as f64 * aspect).round() as i32).max(min_side);
     let mut new_h = cur_h;
 
     let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
@@ -1244,11 +1756,11 @@ unsafe fn fit_window_to_aspect(hwnd: isize, state: &SharedUiState) {
         let max_h = ((mi.rc_work.bottom - mi.rc_work.top) as f64 * 0.92) as i32;
         if new_w > max_w {
             new_w = max_w;
-            new_h = ((new_w as f64 / aspect).round() as i32).max(140);
+            new_h = ((new_w as f64 / aspect).round() as i32).max(min_side);
         }
         if new_h > max_h {
             new_h = max_h;
-            new_w = ((new_h as f64 * aspect).round() as i32).max(140);
+            new_w = ((new_h as f64 * aspect).round() as i32).max(min_side);
         }
     }
 
@@ -1256,6 +1768,7 @@ unsafe fn fit_window_to_aspect(hwnd: isize, state: &SharedUiState) {
 }
 
 unsafe fn toggle_always_on_top(hwnd: isize, state: &SharedUiState) {
+    state.update_ghost_undo(|u| u.unpin = false);
     let next = !state.always_on_top.load(Ordering::Relaxed);
     state.always_on_top.store(next, Ordering::Relaxed);
     let insert_after = if next { HWND_TOPMOST } else { HWND_NOTOPMOST };
@@ -1277,6 +1790,7 @@ unsafe fn toggle_fullscreen(hwnd: isize, state: &SharedUiState) {
     if !fs.active {
         fs.saved_style = GetWindowLongW(hwnd, GWL_STYLE);
         GetWindowRect(hwnd, &mut fs.saved_rect);
+        fs.normal_rect = normal_window_rect(hwnd).unwrap_or(fs.saved_rect);
 
         let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
         let mut mi = MonitorInfo {
@@ -1482,7 +1996,30 @@ unsafe extern "system" fn wnd_proc(
 ) -> isize {
     match msg {
         WM_ERASEBKGND => 1,
-        WM_NCCALCSIZE => 0,
+        WM_NCCALCSIZE => {
+            // Sin bordes: toda la ventana es área cliente. Al maximizar, Windows la hace un poco más
+            // grande que la pantalla (cuenta con un borde que aquí no existe): se recorta al área
+            // visible. El primer campo de NCCALCSIZE_PARAMS es el mismo RECT del caso simple.
+            if l_param != 0 && IsZoomed(hwnd) != 0 {
+                let r = &mut *(l_param as *mut Rect);
+                if let Some(mi) = monitor_info(MonitorFromRect(r, MONITOR_DEFAULTTONEAREST)) {
+                    *r = mi.rc_work;
+                }
+            }
+            0
+        }
+        WM_SIZE => {
+            // Al acoplar o maximizar cambia la proporción: hay que redibujar todo, no solo lo nuevo
+            InvalidateRect(hwnd, null(), 0);
+            if w_param == SIZE_RESTORED {
+                if let Some(state) = get_state() {
+                    if state.fit_pending.swap(false, Ordering::Relaxed) {
+                        PostMessageW(hwnd, WM_APP_FIT_ASPECT, 0, 0);
+                    }
+                }
+            }
+            DefWindowProcW(hwnd, msg, w_param, l_param)
+        }
         WM_HOTKEY => {
             if w_param == HOTKEY_GHOST as usize {
                 if let Some(state) = get_state() {
@@ -1509,7 +2046,7 @@ unsafe extern "system" fn wnd_proc(
                         let in_top_zone = local.x >= 0
                             && local.x < cw
                             && local.y >= 0
-                            && local.y < 54.min(ch);
+                            && local.y < scale_dpi(54, state.dpi(), 96).min(ch);
 
                         let was_vis = state.overlay_visible.swap(in_top_zone, Ordering::Relaxed);
                         if was_vis != in_top_zone {
@@ -1537,13 +2074,15 @@ unsafe extern "system" fn wnd_proc(
             let x = (l_param as i32) << 16 >> 16;
             let y = (l_param as i32) >> 16;
 
+            let mut dpi = 96;
             if let Some(state) = get_state() {
+                dpi = state.dpi();
                 if state.overlay_visible.load(Ordering::Relaxed) {
                     let mut client = Rect::default();
                     if GetClientRect(hwnd, &mut client) != 0 {
                         let mut local = Point { x, y };
                         ScreenToClient(hwnd, &mut local);
-                        let btns = compute_overlay_buttons(client.right - client.left);
+                        let btns = compute_overlay_buttons(client.right - client.left, state.dpi());
                         if btns.bar.contains(local.x, local.y) {
                             return HTCLIENT;
                         }
@@ -1559,7 +2098,7 @@ unsafe extern "system" fn wnd_proc(
             let mut r = Rect::default();
             GetWindowRect(hwnd, &mut r);
 
-            let grip = 8;
+            let grip = scale_dpi(8, dpi, 96);
             let left = x < r.left + grip;
             let right = x >= r.right - grip;
             let top = y < r.top + grip;
@@ -1592,7 +2131,7 @@ unsafe extern "system" fn wnd_proc(
                     let y = (l_param as i32) >> 16;
                     let mut client = Rect::default();
                     if GetClientRect(hwnd, &mut client) != 0 {
-                        let btns = compute_overlay_buttons(client.right - client.left);
+                        let btns = compute_overlay_buttons(client.right - client.left, state.dpi());
                         if btns.btn_pin.contains(x, y) {
                             toggle_always_on_top(hwnd, &state);
                             return 0;
@@ -1627,8 +2166,9 @@ unsafe extern "system" fn wnd_proc(
         WM_GETMINMAXINFO => {
             if l_param != 0 {
                 let mmi = &mut *(l_param as *mut MinMaxInfo);
-                mmi.pt_min_track_size.x = 140;
-                mmi.pt_min_track_size.y = 140;
+                let min_side = scale_dpi(140, get_state().map_or(96, |s| s.dpi()), 96);
+                mmi.pt_min_track_size.x = min_side;
+                mmi.pt_min_track_size.y = min_side;
             }
             0
         }
@@ -1637,30 +2177,54 @@ unsafe extern "system" fn wnd_proc(
                 if let Some(state) = get_state() {
                     let r = &mut *(l_param as *mut Rect);
                     let aspect = state.current_aspect();
-                    let w = (r.right - r.left).max(140) as f64;
-                    let h = (r.bottom - r.top).max(140) as f64;
+                    let min_side = scale_dpi(140, state.dpi(), 96);
+                    let w = (r.right - r.left).max(min_side) as f64;
+                    let h = (r.bottom - r.top).max(min_side) as f64;
 
                     match w_param {
                         WMSZ_LEFT | WMSZ_RIGHT => {
                             let new_h = (w / aspect).round() as i32;
-                            r.bottom = r.top + new_h.max(140);
+                            r.bottom = r.top + new_h.max(min_side);
                         }
                         WMSZ_TOP | WMSZ_BOTTOM => {
                             let new_w = (h * aspect).round() as i32;
-                            r.right = r.left + new_w.max(140);
+                            r.right = r.left + new_w.max(min_side);
                         }
                         WMSZ_TOPLEFT | WMSZ_TOPRIGHT => {
                             let new_h = (w / aspect).round() as i32;
-                            r.top = r.bottom - new_h.max(140);
+                            r.top = r.bottom - new_h.max(min_side);
                         }
                         WMSZ_BOTTOMLEFT | WMSZ_BOTTOMRIGHT => {
                             let new_h = (w / aspect).round() as i32;
-                            r.bottom = r.top + new_h.max(140);
+                            r.bottom = r.top + new_h.max(min_side);
                         }
                         _ => {}
                     }
                     return 1;
                 }
+            }
+            0
+        }
+        WM_DPICHANGED => {
+            // La ventana pasó a una pantalla con otra escala: conservar su tamaño aparente
+            if let Some(state) = get_state() {
+                state.dpi.store((w_param & 0xFFFF) as u32, Ordering::Relaxed);
+                // `try_lock`: este aviso también llega desde dentro de `toggle_fullscreen`, que ya
+                // fija el rectángulo correcto por su cuenta.
+                let windowed = state.fullscreen.try_lock().is_ok_and(|f| !f.active);
+                if windowed && l_param != 0 {
+                    let r = &*(l_param as *const Rect);
+                    SetWindowPos(
+                        hwnd,
+                        0,
+                        r.left,
+                        r.top,
+                        r.right - r.left,
+                        r.bottom - r.top,
+                        SWP_NOZORDER | SWP_NOOWNERZORDER,
+                    );
+                }
+                InvalidateRect(hwnd, null(), 0);
             }
             0
         }
@@ -1672,41 +2236,41 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_APP_API_CMD => {
             if let Some(state) = get_state() {
-                let cmds: Vec<ApiCommand> = state
-                    .api_queue
-                    .lock()
-                    .map(|mut q| std::mem::take(&mut *q))
-                    .unwrap_or_default();
+                let (cmds, up_to) = state.take_api_commands();
                 for cmd in cmds {
                     match cmd {
-                        ApiCommand::Pin(opt) => {
-                            let cur = state.always_on_top.load(Ordering::Relaxed);
-                            if opt.map(|v| v != cur).unwrap_or(true) {
+                        ApiCommand::Pin(sw) => {
+                            if sw.changes(state.always_on_top.load(Ordering::Relaxed)) {
                                 toggle_always_on_top(hwnd, &state);
+                            } else {
+                                // Ya estaba así, quizá por el Modo Fantasma: ahora es a pedido
+                                state.update_ghost_undo(|u| u.unpin = false);
                             }
                         }
-                        ApiCommand::Ghost(opt) => {
-                            let cur = state.ghost_mode.load(Ordering::Relaxed);
-                            if opt.map(|v| v != cur).unwrap_or(true) {
+                        ApiCommand::Ghost(sw) => {
+                            if sw.changes(state.ghost_mode.load(Ordering::Relaxed)) {
                                 toggle_ghost_mode(hwnd, &state);
                             }
                         }
-                        ApiCommand::Fullscreen => toggle_fullscreen(hwnd, &state),
+                        ApiCommand::Fullscreen(sw) => {
+                            let is_fs = state.fullscreen.lock().map(|f| f.active).unwrap_or(false);
+                            if sw.changes(is_fs) {
+                                toggle_fullscreen(hwnd, &state);
+                            }
+                        }
                         ApiCommand::Opacity(a) => set_opacity(hwnd, &state, a),
                         ApiCommand::RotateDelta(d) => state.rotate_step(hwnd, d),
                         ApiCommand::SetRotation(r) => {
                             state.rotation.store(r % 4, Ordering::Relaxed);
                             state.rotate_step(hwnd, 0);
                         }
-                        ApiCommand::Mirror(opt) => {
-                            let cur = state.mirror_h.load(Ordering::Relaxed);
-                            if opt.map(|v| v != cur).unwrap_or(true) {
+                        ApiCommand::Mirror(sw) => {
+                            if sw.changes(state.mirror_h.load(Ordering::Relaxed)) {
                                 state.toggle_mirror(hwnd);
                             }
                         }
-                        ApiCommand::Sharpen(opt) => {
-                            let cur = state.sharpen.load(Ordering::Relaxed);
-                            if opt.map(|v| v != cur).unwrap_or(true) {
+                        ApiCommand::Sharpen(sw) => {
+                            if sw.changes(state.sharpen.load(Ordering::Relaxed)) {
                                 state.toggle_sharpen(hwnd);
                             }
                         }
@@ -1722,10 +2286,13 @@ unsafe extern "system" fn wnd_proc(
                         }
                         ApiCommand::Screenshot => capture_screenshot(hwnd, &state),
                         ApiCommand::Close => {
+                            // Contestar antes: cerrar puede tardar y ya no hay estado que esperar
+                            state.api_commands_done(up_to);
                             DestroyWindow(hwnd);
                         }
                     }
                 }
+                state.api_commands_done(up_to);
             }
             0
         }
@@ -1822,6 +2389,9 @@ unsafe extern "system" fn wnd_proc(
             if let Some(state) = get_state() {
                 state.save_config(hwnd);
                 state.running.store(false, Ordering::Relaxed);
+                // Ya no se atenderá nada más: que la API no se quede esperando
+                state.hwnd.store(0, Ordering::Relaxed);
+                state.api_commands_done(u64::MAX);
             }
             PostQuitMessage(0);
             0
@@ -1830,7 +2400,113 @@ unsafe extern "system" fn wnd_proc(
     }
 }
 
+/// Posición de muestreo en un eje: índice del primer píxel (`<= len - 2`) y peso 0..=256 del segundo.
+/// Los pesos van repetidos por canal, `[256-w; 4] + [w; 4]`, listos para cargar en un registro SSE2.
+#[derive(Clone, Copy)]
+struct Sample {
+    pos: usize,
+    weights: [u16; 8],
+}
+
+impl Sample {
+    fn new(pos: usize, w: u16) -> Self {
+        let i = 256 - w;
+        Sample { pos, weights: [i, i, i, i, w, w, w, w] }
+    }
+}
+
+/// Reparte `dst` muestras uniformes a lo largo de `src` píxeles, de extremo a extremo.
+fn sample_axis(src: usize, dst: usize, reversed: bool) -> Vec<Sample> {
+    let step = (((src - 1) as u64) << 16) / (dst.max(2) - 1) as u64;
+    (0..dst)
+        .map(|d| {
+            let fp = (if reversed { dst - 1 - d } else { d }) as u64 * step;
+            let pos = (fp >> 16) as usize;
+            if pos >= src - 1 {
+                Sample::new(src - 2, 256)
+            } else {
+                Sample::new(pos, ((fp >> 8) & 0xFF) as u16)
+            }
+        })
+        .collect()
+}
+
+/// Bloque de 2x2 píxeles BGRA del origen: los dos de arriba y los dos de abajo.
+type Quad<'a> = (&'a [u8; 8], &'a [u8; 8]);
+
+/// Interpola un píxel. Referencia exacta de `bilinear_pair`, y ruta para procesadores no x64.
+#[inline(always)]
+fn bilinear_one((top, bottom): Quad, wx: &Sample, wy: &Sample) -> [u8; 4] {
+    let (ix, x) = (wx.weights[0] as u32, wx.weights[4] as u32);
+    let (iy, y) = (wy.weights[0] as u32, wy.weights[4] as u32);
+    let mut out = [255u8; 4];
+    for c in 0..3 {
+        let t = top[c] as u32 * ix + top[c + 4] as u32 * x;
+        let b = bottom[c] as u32 * ix + bottom[c + 4] as u32 * x;
+        out[c] = ((t * iy + b * y + 32768) >> 16) as u8;
+    }
+    out
+}
+
+/// Interpola dos píxeles a la vez con SSE2 (presente en todo Windows x64). Mismo resultado, bit a bit.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn bilinear_pair(q: [Quad; 2], wx: [&Sample; 2], wy: [&Sample; 2]) -> [u8; 8] {
+    use std::arch::x86_64::*;
+    // SAFETY: SSE2 es parte de x86_64; todas las cargas son de arreglos del tamaño exacto y sin
+    // requisito de alineación.
+    unsafe {
+        let zero = _mm_setzero_si128();
+        let weights = |s: &Sample| _mm_loadu_si128(s.weights.as_ptr() as *const __m128i);
+        let (x0, x1) = (weights(wx[0]), weights(wx[1]));
+        // Horizontal: p0*(256-w) + p1*w. Cabe en 16 bits sin signo (255*256).
+        let horizontal = |a: &[u8; 8], b: &[u8; 8]| {
+            let load = |p: &[u8; 8]| _mm_unpacklo_epi8(_mm_loadl_epi64(p.as_ptr() as *const __m128i), zero);
+            let (a, b) = (_mm_mullo_epi16(load(a), x0), _mm_mullo_epi16(load(b), x1));
+            _mm_add_epi16(_mm_unpacklo_epi64(a, b), _mm_unpackhi_epi64(a, b))
+        };
+        let top = horizontal(q[0].0, q[1].0);
+        let bottom = horizontal(q[0].1, q[1].1);
+        // Vertical, en 32 bits exactos
+        let (y0, y1) = (weights(wy[0]), weights(wy[1]));
+        let (wt, wb) = (_mm_unpacklo_epi64(y0, y1), _mm_unpackhi_epi64(y0, y1));
+        let (tl, th) = (_mm_mullo_epi16(top, wt), _mm_mulhi_epu16(top, wt));
+        let (bl, bh) = (_mm_mullo_epi16(bottom, wb), _mm_mulhi_epu16(bottom, wb));
+        let half = _mm_set1_epi32(32768);
+        let blend = |a: __m128i, b: __m128i| {
+            _mm_srli_epi32(_mm_add_epi32(_mm_add_epi32(a, b), half), 16)
+        };
+        let lo = blend(_mm_unpacklo_epi16(tl, th), _mm_unpacklo_epi16(bl, bh));
+        let hi = blend(_mm_unpackhi_epi16(tl, th), _mm_unpackhi_epi16(bl, bh));
+        let px = _mm_packus_epi16(_mm_packs_epi32(lo, hi), zero);
+        let px = _mm_or_si128(px, _mm_set1_epi32(0xFF00_0000u32 as i32));
+        (_mm_cvtsi128_si64(px) as u64).to_le_bytes()
+    }
+}
+
+/// Rellena una fila del destino. `quad(i)` entrega el bloque del origen para la columna `i`, y
+/// `wx(i)` / `wy(i)` sus pesos.
+#[inline(always)]
+fn fill_row<'a>(
+    dst_row: &mut [u8],
+    quad: impl Fn(usize) -> Quad<'a>,
+    wx: impl Fn(usize) -> &'a Sample,
+    wy: impl Fn(usize) -> &'a Sample,
+) {
+    let mut done = 0usize;
+    #[cfg(target_arch = "x86_64")]
+    for pair in dst_row.chunks_exact_mut(8) {
+        let i = done;
+        pair.copy_from_slice(&bilinear_pair([quad(i), quad(i + 1)], [wx(i), wx(i + 1)], [wy(i), wy(i + 1)]));
+        done += 2;
+    }
+    for (i, px) in dst_row.chunks_exact_mut(4).enumerate().skip(done) {
+        px.copy_from_slice(&bilinear_one(quad(i), wx(i), wy(i)));
+    }
+}
+
 /// Escalador bilineal HD con soporte integrado de rotación (0/90/180/270°) y espejo horizontal.
+/// Requiere `src_w >= 2` y `src_h >= 2`. Las imágenes grandes se reparten entre varios núcleos.
 fn scale_bgra_transformed(
     src: &[u8],
     src_w: usize,
@@ -1852,130 +2528,58 @@ fn scale_bgra_transformed(
         return;
     }
 
-    // Camino rápido para rot == 0 (caso más común)
-    if rot == 0 {
-        let x_step = (((src_w - 1) as u64) << 16) / (dst_w.max(2) - 1) as u64;
-        let y_step = (((src_h - 1) as u64) << 16) / (dst_h.max(2) - 1) as u64;
+    let sideways = rot % 2 == 1;
+    // Qué eje del origen recorre cada columna y cada fila del destino, y en qué sentido
+    let (along_x, along_y) = match rot {
+        0 => (sample_axis(src_w, dst_w, mirror_h), sample_axis(src_h, dst_h, false)),
+        1 => (sample_axis(src_h, dst_w, !mirror_h), sample_axis(src_w, dst_h, false)), // +90° horario
+        2 => (sample_axis(src_w, dst_w, !mirror_h), sample_axis(src_h, dst_h, true)),  // 180°
+        _ => (sample_axis(src_h, dst_w, mirror_h), sample_axis(src_w, dst_h, true)),   // 270°
+    };
+    let stride = src_w * 4;
+    assert!(src.len() >= stride * src_h);
+    // Bloque 2x2 cuya esquina superior izquierda es (x, y)
+    let quad_at = |x: usize, y: usize| -> Quad {
+        let at = |o: usize| src[o..].first_chunk::<8>().expect("muestra dentro de la imagen");
+        let o = y * stride + x * 4;
+        (at(o), at(o + stride))
+    };
 
-        let mut x_idx = Vec::with_capacity(dst_w);
-        let mut x_wx = Vec::with_capacity(dst_w);
-        for dx in 0..dst_w {
-            let sample_dx = if mirror_h { dst_w - 1 - dx } else { dx };
-            let sx_fp = sample_dx as u64 * x_step;
-            let x0 = (sx_fp >> 16) as usize;
-            let wx = ((sx_fp >> 8) & 0xFF) as u32;
-            x_idx.push(x0.min(src_w - 2));
-            x_wx.push(wx);
-        }
-
-        for dy in 0..dst_h {
-            let sy_fp = dy as u64 * y_step;
-            let y0 = ((sy_fp >> 16) as usize).min(src_h - 2);
-            let wy = ((sy_fp >> 8) & 0xFF) as u32;
-            let iwy = 256 - wy;
-
-            let row0 = &src[y0 * src_w * 4..(y0 + 1) * src_w * 4];
-            let row1 = &src[(y0 + 1) * src_w * 4..(y0 + 2) * src_w * 4];
-            let dst_row = &mut dst[dy * dst_w * 4..(dy + 1) * dst_w * 4];
-
-            for dx in 0..dst_w {
-                let x0 = x_idx[dx] * 4;
-                let x1 = x0 + 4;
-                let wx = x_wx[dx];
-                let iwx = 256 - wx;
-
-                let w00 = iwx * iwy;
-                let w10 = wx * iwy;
-                let w01 = iwx * wy;
-                let w11 = wx * wy;
-
-                let o = dx * 4;
-                dst_row[o] = ((row0[x0] as u32 * w00
-                    + row0[x1] as u32 * w10
-                    + row1[x0] as u32 * w01
-                    + row1[x1] as u32 * w11
-                    + 32768)
-                    >> 16) as u8;
-                dst_row[o + 1] = ((row0[x0 + 1] as u32 * w00
-                    + row0[x1 + 1] as u32 * w10
-                    + row1[x0 + 1] as u32 * w01
-                    + row1[x1 + 1] as u32 * w11
-                    + 32768)
-                    >> 16) as u8;
-                dst_row[o + 2] = ((row0[x0 + 2] as u32 * w00
-                    + row0[x1 + 2] as u32 * w10
-                    + row1[x0 + 2] as u32 * w01
-                    + row1[x1 + 2] as u32 * w11
-                    + 32768)
-                    >> 16) as u8;
-                dst_row[o + 3] = 255;
+    let fill = |first_row: usize, rows: &mut [u8]| {
+        for (dy, dst_row) in rows.chunks_exact_mut(dst_w * 4).enumerate() {
+            let v = &along_y[first_row + dy];
+            if sideways {
+                // Rotado, cada fila del destino es una columna del origen
+                fill_row(dst_row, |i| quad_at(v.pos, along_x[i].pos), |_| v, |i| &along_x[i]);
+            } else {
+                fill_row(dst_row, |i| quad_at(along_x[i].pos, v.pos), |i| &along_x[i], |_| v);
             }
         }
-        return;
-    }
+    };
 
-    // Camino general para rotaciones 90° / 180° / 270° (+ espejo opcional)
-    let dw_max = (dst_w.max(2) - 1) as f32;
-    let dh_max = (dst_h.max(2) - 1) as f32;
-    let sw_max = (src_w - 1) as f32;
-    let sh_max = (src_h - 1) as f32;
-
-    for dy in 0..dst_h {
-        let v = dy as f32 / dh_max;
-        let dst_row = &mut dst[dy * dst_w * 4..(dy + 1) * dst_w * 4];
-        for dx in 0..dst_w {
-            let mut u = dx as f32 / dw_max;
-            if mirror_h {
-                u = 1.0 - u;
-            }
-            let (su, sv) = match rot {
-                1 => (v, 1.0 - u),       // +90° horario
-                2 => (1.0 - u, 1.0 - v), // 180°
-                3 => (1.0 - v, u),       // -90° / 270°
-                _ => (u, v),
-            };
-
-            let fx = (su * sw_max).clamp(0.0, (src_w - 2) as f32);
-            let fy = (sv * sh_max).clamp(0.0, (src_h - 2) as f32);
-            let x0 = fx as usize;
-            let y0 = fy as usize;
-            let wx = ((fx - x0 as f32) * 256.0) as u32;
-            let wy = ((fy - y0 as f32) * 256.0) as u32;
-            let iwx = 256 - wx;
-            let iwy = 256 - wy;
-
-            let w00 = iwx * iwy;
-            let w10 = wx * iwy;
-            let w01 = iwx * wy;
-            let w11 = wx * wy;
-
-            let i00 = (y0 * src_w + x0) * 4;
-            let i10 = i00 + 4;
-            let i01 = i00 + src_w * 4;
-            let i11 = i01 + 4;
-
-            let o = dx * 4;
-            dst_row[o] = ((src[i00] as u32 * w00
-                + src[i10] as u32 * w10
-                + src[i01] as u32 * w01
-                + src[i11] as u32 * w11
-                + 32768)
-                >> 16) as u8;
-            dst_row[o + 1] = ((src[i00 + 1] as u32 * w00
-                + src[i10 + 1] as u32 * w10
-                + src[i01 + 1] as u32 * w01
-                + src[i11 + 1] as u32 * w11
-                + 32768)
-                >> 16) as u8;
-            dst_row[o + 2] = ((src[i00 + 2] as u32 * w00
-                + src[i10 + 2] as u32 * w10
-                + src[i01 + 2] as u32 * w01
-                + src[i11 + 2] as u32 * w11
-                + 32768)
-                >> 16) as u8;
-            dst_row[o + 3] = 255;
+    // Por debajo de ~0,9 Mpx repartir el trabajo cuesta más de lo que ahorra
+    let workers = if dst_w * dst_h < 900_000 { 1 } else { paint_workers() };
+    let band = dst_h.div_ceil(workers);
+    std::thread::scope(|scope| {
+        let mut bands = dst.chunks_mut(band * dst_w * 4).enumerate();
+        let own = bands.next();
+        for (i, rows) in bands {
+            let fill = &fill;
+            scope.spawn(move || fill(i * band, rows));
         }
-    }
+        if let Some((_, rows)) = own {
+            fill(0, rows);
+        }
+    });
+}
+
+/// Núcleos que puede usar el dibujo (se deja margen para el decodificador y otras apps).
+fn paint_workers() -> usize {
+    static COUNT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *COUNT.get_or_init(|| {
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+        (cores / 2).clamp(1, 4)
+    })
 }
 
 /// Aplica Brillo y Contraste mediante una LUT de 256 bytes (ultra rápido).
@@ -1999,30 +2603,28 @@ fn apply_brightness_contrast(buf: &mut [u8], brightness_pct: i32, contrast_pct: 
 
 /// Filtro rápido de nitidez HD (realce suave de bordes 5-tap sin artefactos).
 fn apply_hd_sharpen(src: &[u8], dst: &mut Vec<u8>, w: usize, h: usize) {
+    dst.clear();
+    dst.extend_from_slice(src);
     if w < 3 || h < 3 {
         return;
     }
-    dst.resize(src.len(), 0);
-    dst.copy_from_slice(src);
     let stride = w * 4;
+    let inner = stride - 8; // sin la primera ni la última columna
 
     for y in 1..h - 1 {
         let row = y * stride;
-        let up = (y - 1) * stride;
-        let dn = (y + 1) * stride;
-        for x in 1..w - 1 {
-            let i = row + x * 4;
-            for c in 0..3 {
-                let center = src[i + c] as i32;
-                let neighbors = src[i - 4 + c] as i32
-                    + src[i + 4 + c] as i32
-                    + src[up + x * 4 + c] as i32
-                    + src[dn + x * 4 + c] as i32;
-                // Unsharp mask ligero: center + 0.375 * (4*center - neighbors)
-                let diff = (center * 4) - neighbors;
-                let val = (center + ((diff * 3) >> 5)).clamp(0, 255);
-                dst[i + c] = val as u8;
-            }
+        let center = &src[row + 4..][..inner];
+        let left = &src[row..][..inner];
+        let right = &src[row + 8..][..inner];
+        let up = &src[row - stride + 4..][..inner];
+        let down = &src[row + stride + 4..][..inner];
+        let out = &mut dst[row + 4..][..inner];
+        // Unsharp mask ligero: centro + 3/32 * (4*centro - vecinos). Todo cabe en 16 bits, lo que
+        // permite al compilador procesar muchos canales a la vez. El alfa (255 constante) no cambia.
+        for i in 0..inner {
+            let c = center[i] as i16;
+            let sum = left[i] as i16 + right[i] as i16 + up[i] as i16 + down[i] as i16;
+            out[i] = (c + (((c * 4 - sum) * 3) >> 5)).clamp(0, 255) as u8;
         }
     }
 }
@@ -2054,6 +2656,19 @@ unsafe fn paint_window_double_buffered(hwnd: isize, hdc: isize, state: &SharedUi
     DeleteDC(mem_dc);
 }
 
+/// Dónde dibujar un video de `vw`x`vh` dentro de un área de `cw`x`ch` sin deformarlo:
+/// `(x, y, ancho, alto)`. Si el área ya tiene su proporción, salvo el redondeo a píxeles, la llena.
+fn fit_video(cw: i32, ch: i32, vw: i32, vh: i32) -> (i32, i32, i32, i32) {
+    const ROUNDING: i32 = 2;
+    let scale = (cw as f64 / vw as f64).min(ch as f64 / vh as f64);
+    let w = ((vw as f64 * scale).round() as i32).max(2).min(cw);
+    let h = ((vh as f64 * scale).round() as i32).max(2).min(ch);
+    if cw - w <= ROUNDING && ch - h <= ROUNDING {
+        return (0, 0, cw, ch);
+    }
+    ((cw - w) / 2, (ch - h) / 2, w, h)
+}
+
 unsafe fn paint_scene(hdc: isize, cw: i32, ch: i32, state: &SharedUiState) {
     let mut drew_video = false;
     let frame_opt = state.latest_frame.lock().ok().and_then(|g| g.clone());
@@ -2062,22 +2677,13 @@ unsafe fn paint_scene(hdc: isize, cw: i32, ch: i32, state: &SharedUiState) {
         let fw = frame.width as i32;
         let fh = frame.height as i32;
         if fw > 1 && fh > 1 && frame.bgra.len() >= (fw as usize * fh as usize * 4) {
-            let is_fs = state.fullscreen.lock().map(|f| f.active).unwrap_or(false);
             let rot = state.rotation.load(Ordering::Relaxed);
             let mirror = state.mirror_h.load(Ordering::Relaxed);
-            let eff_fw = if rot % 2 == 1 { fh } else { fw };
-            let eff_fh = if rot % 2 == 1 { fw } else { fh };
+            let (eff_fw, eff_fh) = if rot % 2 == 1 { (fh, fw) } else { (fw, fh) };
 
-            let (dst_x, dst_y, dst_w, dst_h) = if is_fs {
-                let scale = (cw as f64 / eff_fw as f64).min(ch as f64 / eff_fh as f64);
-                let dw = ((eff_fw as f64 * scale).round() as i32).max(2).min(cw);
-                let dh = ((eff_fh as f64 * scale).round() as i32).max(2).min(ch);
-                ((cw - dw) / 2, (ch - dh) / 2, dw, dh)
-            } else {
-                (0, 0, cw, ch)
-            };
-
-            if is_fs {
+            // Pantalla completa, maximizada o acoplada con Win+flechas: franjas negras, no estirar
+            let (dst_x, dst_y, dst_w, dst_h) = fit_video(cw, ch, eff_fw, eff_fh);
+            if (dst_w, dst_h) != (cw, ch) {
                 let black = CreateSolidBrush(rgb(0, 0, 0));
                 FillRect(hdc, &Rect { left: 0, top: 0, right: cw, bottom: ch }, black);
                 DeleteObject(black);
@@ -2162,12 +2768,13 @@ unsafe fn paint_scene(hdc: isize, cw: i32, ch: i32, state: &SharedUiState) {
             .map(|ts| ts.text.clone())
     });
     if let Some(txt) = toast_text {
-        paint_toast(hdc, cw, ch, &txt);
+        paint_toast(hdc, cw, ch, state.dpi(), &txt);
     }
 }
 
 unsafe fn paint_floating_bar(hdc: isize, cw: i32, state: &SharedUiState) {
-    let btns = compute_overlay_buttons(cw);
+    let z = |v: i32| scale_dpi(v, state.dpi(), 96);
+    let btns = compute_overlay_buttons(cw, state.dpi());
     let s = tr(state.lang());
     SetBkMode(hdc, TRANSPARENT);
 
@@ -2181,13 +2788,13 @@ unsafe fn paint_floating_bar(hdc: isize, cw: i32, state: &SharedUiState) {
         btns.bar.top,
         btns.bar.right,
         btns.bar.bottom,
-        14,
-        14,
+        z(14),
+        z(14),
     );
 
     let font_face = to_wide("Segoe UI");
     let btn_font = CreateFontW(
-        -12, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0,
+        -z(12), 0, 0, 0, FW_SEMIBOLD, 0, 0, 0,
         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH,
         font_face.as_ptr(),
     );
@@ -2201,7 +2808,7 @@ unsafe fn paint_floating_bar(hdc: isize, cw: i32, state: &SharedUiState) {
         let pen = CreatePen(PS_SOLID, 1, fill);
         SelectObject(hdc, br);
         SelectObject(hdc, pen);
-        RoundRect(hdc, r.left, r.top, r.right, r.bottom, 10, 10);
+        RoundRect(hdc, r.left, r.top, r.right, r.bottom, z(10), z(10));
         SetTextColor(hdc, text_col);
         let w = to_wide(label);
         let mut rr = r;
@@ -2233,31 +2840,32 @@ unsafe fn paint_floating_bar(hdc: isize, cw: i32, state: &SharedUiState) {
     DeleteObject(bar_pen);
 }
 
-unsafe fn paint_toast(hdc: isize, cw: i32, ch: i32, text: &str) {
+unsafe fn paint_toast(hdc: isize, cw: i32, ch: i32, dpi: u32, text: &str) {
+    let z = |v: i32| scale_dpi(v, dpi, 96);
     SetBkMode(hdc, TRANSPARENT);
-    let tw = (cw - 24).clamp(110, 260);
-    let th = 28;
+    let tw = (cw - z(24)).clamp(z(110), z(260));
+    let th = z(28);
     let x0 = (cw - tw) / 2;
-    let y0 = (ch - th - 26).max(48);
+    let y0 = (ch - th - z(26)).max(z(48));
 
     let br = CreateSolidBrush(rgb(18, 24, 34));
     let pen = CreatePen(PS_SOLID, 1, rgb(56, 217, 185));
     let old_br = SelectObject(hdc, br);
     let old_pen = SelectObject(hdc, pen);
-    RoundRect(hdc, x0, y0, x0 + tw, y0 + th, 14, 14);
+    RoundRect(hdc, x0, y0, x0 + tw, y0 + th, z(14), z(14));
 
     let font_face = to_wide("Segoe UI");
     let f = CreateFontW(
-        -12, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0,
+        -z(12), 0, 0, 0, FW_SEMIBOLD, 0, 0, 0,
         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH,
         font_face.as_ptr(),
     );
     let old_font = SelectObject(hdc, f);
     SetTextColor(hdc, rgb(240, 250, 248));
     let mut r = Rect {
-        left: x0 + 6,
+        left: x0 + z(6),
         top: y0,
-        right: x0 + tw - 6,
+        right: x0 + tw - z(6),
         bottom: y0 + th,
     };
     let w = to_wide(text);
@@ -2273,68 +2881,69 @@ unsafe fn paint_toast(hdc: isize, cw: i32, ch: i32, text: &str) {
 
 unsafe fn paint_waiting_screen(hdc: isize, cw: i32, ch: i32, state: &SharedUiState) {
     let s = tr(state.lang());
+    let z = |v: i32| scale_dpi(v, state.dpi(), 96);
     let wait_bg = CreateSolidBrush(rgb(10, 12, 18));
     FillRect(hdc, &Rect { left: 0, top: 0, right: cw, bottom: ch }, wait_bg);
     DeleteObject(wait_bg);
     SetBkMode(hdc, TRANSPARENT);
 
-    let compact = cw < 250 || ch < 430;
+    let compact = cw < z(250) || ch < z(430);
     let font_face = to_wide("Segoe UI");
 
     let title_font = CreateFontW(
-        if compact { -18 } else { -24 },
+        if compact { -z(18) } else { -z(24) },
         0, 0, 0, FW_SEMIBOLD, 0, 0, 0,
         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH,
         font_face.as_ptr(),
     );
     let badge_font = CreateFontW(
-        if compact { -11 } else { -13 },
+        if compact { -z(11) } else { -z(13) },
         0, 0, 0, FW_MEDIUM, 0, 0, 0,
         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH,
         font_face.as_ptr(),
     );
     let url_font = CreateFontW(
-        if compact { -14 } else { -18 },
+        if compact { -z(14) } else { -z(18) },
         0, 0, 0, FW_SEMIBOLD, 0, 0, 0,
         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH,
         font_face.as_ptr(),
     );
     let body_font = CreateFontW(
-        if compact { -11 } else { -13 },
+        if compact { -z(11) } else { -z(13) },
         0, 0, 0, FW_NORMAL, 0, 0, 0,
         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH,
         font_face.as_ptr(),
     );
 
-    let pad = if compact { 14 } else { 24 };
+    let pad = if compact { z(14) } else { z(24) };
     let center_x = cw / 2;
-    let top_y = (ch / 2 - if compact { 115 } else { 190 }).max(48);
+    let top_y = (ch / 2 - if compact { z(115) } else { z(190) }).max(z(48));
 
-    let phone_w = if compact { 42 } else { 62 };
-    let phone_h = if compact { 72 } else { 108 };
+    let phone_w = if compact { z(42) } else { z(62) };
+    let phone_h = if compact { z(72) } else { z(108) };
     let px0 = center_x - phone_w / 2;
     let py0 = top_y;
     let phone_br = CreateSolidBrush(rgb(18, 25, 38));
-    let phone_pen = CreatePen(PS_SOLID, 2, rgb(56, 217, 185));
+    let phone_pen = CreatePen(PS_SOLID, z(2), rgb(56, 217, 185));
     let old_br = SelectObject(hdc, phone_br);
     let old_pen = SelectObject(hdc, phone_pen);
-    RoundRect(hdc, px0, py0, px0 + phone_w, py0 + phone_h, 16, 16);
+    RoundRect(hdc, px0, py0, px0 + phone_w, py0 + phone_h, z(16), z(16));
 
     let isl_w = phone_w / 3;
-    let isl_h = if compact { 4 } else { 6 };
+    let isl_h = if compact { z(4) } else { z(6) };
     let isl_br = CreateSolidBrush(rgb(10, 12, 18));
     let isl_pen = CreatePen(PS_SOLID, 1, rgb(32, 42, 60));
     SelectObject(hdc, isl_br);
     SelectObject(hdc, isl_pen);
-    RoundRect(hdc, center_x - isl_w / 2, py0 + 8, center_x + isl_w / 2, py0 + 8 + isl_h, 4, 4);
+    RoundRect(hdc, center_x - isl_w / 2, py0 + z(8), center_x + isl_w / 2, py0 + z(8) + isl_h, z(4), z(4));
 
-    let card_y = py0 + phone_h + if compact { 54 } else { 84 };
-    let card_h = if compact { 34 } else { 44 };
+    let card_y = py0 + phone_h + if compact { z(54) } else { z(84) };
+    let card_h = if compact { z(34) } else { z(44) };
     let card_br = CreateSolidBrush(rgb(18, 24, 34));
     let card_pen = CreatePen(PS_SOLID, 1, rgb(42, 64, 78));
     SelectObject(hdc, card_br);
     SelectObject(hdc, card_pen);
-    RoundRect(hdc, pad, card_y, cw - pad, card_y + card_h, 12, 12);
+    RoundRect(hdc, pad, card_y, cw - pad, card_y + card_h, z(12), z(12));
 
     SelectObject(hdc, old_br);
     SelectObject(hdc, old_pen);
@@ -2349,9 +2958,9 @@ unsafe fn paint_waiting_screen(hdc: isize, cw: i32, ch: i32, state: &SharedUiSta
     SetTextColor(hdc, rgb(245, 248, 255));
     let mut r_title = Rect {
         left: pad,
-        top: py0 + phone_h + 12,
+        top: py0 + phone_h + z(12),
         right: cw - pad,
-        bottom: py0 + phone_h + 44,
+        bottom: py0 + phone_h + z(44),
     };
     let title_txt = to_wide("Umbral iPhone");
     DrawTextW(hdc, title_txt.as_ptr(), -1, &mut r_title, DT_CENTER | DT_SINGLELINE | DT_NOPREFIX);
@@ -2362,19 +2971,19 @@ unsafe fn paint_waiting_screen(hdc: isize, cw: i32, ch: i32, state: &SharedUiSta
     let status_w = to_wide(&status);
     let mut r_status = Rect {
         left: pad,
-        top: py0 + phone_h + if compact { 34 } else { 46 },
+        top: py0 + phone_h + if compact { z(34) } else { z(46) },
         right: cw - pad,
-        bottom: card_y - 4,
+        bottom: card_y - z(4),
     };
     DrawTextW(hdc, status_w.as_ptr(), -1, &mut r_status, DT_CENTER | DT_WORDBREAK | DT_NOPREFIX);
 
     SelectObject(hdc, url_font);
     SetTextColor(hdc, rgb(74, 232, 185));
-    let banner_w = to_wide(&state.display_banner);
+    let banner_w = to_wide(&state.display_banner());
     let mut r_url = Rect {
-        left: pad + 8,
+        left: pad + z(8),
         top: card_y,
-        right: cw - pad - 8,
+        right: cw - pad - z(8),
         bottom: card_y + card_h,
     };
     DrawTextW(hdc, banner_w.as_ptr(), -1, &mut r_url, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
@@ -2385,9 +2994,9 @@ unsafe fn paint_waiting_screen(hdc: isize, cw: i32, ch: i32, state: &SharedUiSta
         let guide = to_wide(s.guide_body);
         let mut r_guide = Rect {
             left: pad,
-            top: card_y + card_h + 18,
+            top: card_y + card_h + z(18),
             right: cw - pad,
-            bottom: ch - 14,
+            bottom: ch - z(14),
         };
         DrawTextW(hdc, guide.as_ptr(), -1, &mut r_guide, DT_CENTER | DT_WORDBREAK | DT_NOPREFIX);
     }
@@ -2397,4 +3006,394 @@ unsafe fn paint_waiting_screen(hdc: isize, cw: i32, ch: i32, state: &SharedUiSta
     DeleteObject(badge_font);
     DeleteObject(url_font);
     DeleteObject(body_font);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn noise(len: usize) -> Vec<u8> {
+        let mut seed = 987654321u32;
+        let mut v: Vec<u8> = (0..len)
+            .map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                (seed >> 24) as u8
+            })
+            .collect();
+        v.iter_mut().skip(3).step_by(4).for_each(|a| *a = 255);
+        v
+    }
+
+    /// Fórmula original del escalador (sin rotación), píxel a píxel.
+    fn reference_scale(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        let (xs, ys) = (sample_axis(sw, dw, false), sample_axis(sh, dh, false));
+        for y in &ys {
+            for x in &xs {
+                let (wx, wy) = (x.weights[4] as u32, y.weights[4] as u32);
+                let at = |dx: usize, dy: usize, c: usize| src[((y.pos + dy) * sw + x.pos + dx) * 4 + c] as u32;
+                for c in 0..3 {
+                    let v = at(0, 0, c) * (256 - wx) * (256 - wy)
+                        + at(1, 0, c) * wx * (256 - wy)
+                        + at(0, 1, c) * (256 - wx) * wy
+                        + at(1, 1, c) * wx * wy;
+                    out.push(((v + 32768) >> 16) as u8);
+                }
+                out.push(255);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn fast_scaler_matches_reference_exactly() {
+        let (sw, sh) = (97, 211);
+        let src = noise(sw * sh * 4);
+        let mut out = Vec::new();
+        for (dw, dh) in [(35, 76), (140, 304), (97, 100), (2, 2), (50, 211), (700, 1500)] {
+            scale_bgra_transformed(&src, sw, sh, &mut out, dw, dh, 0, false);
+            assert!(out == reference_scale(&src, sw, sh, dw, dh), "{}x{}", dw, dh);
+        }
+    }
+
+    #[test]
+    fn rotations_and_mirror_place_every_pixel() {
+        let (w, h) = (7usize, 5usize);
+        let src = noise(w * h * 4);
+        let px = |x: usize, y: usize| src[(y * w + x) * 4..][..4].to_vec();
+        for rot in 0..4u8 {
+            for mirror in [false, true] {
+                let (dw, dh) = if rot % 2 == 1 { (h, w) } else { (w, h) };
+                let mut out = Vec::new();
+                scale_bgra_transformed(&src, w, h, &mut out, dw, dh, rot, mirror);
+                for dy in 0..dh {
+                    for dx in 0..dw {
+                        let mx = if mirror { dw - 1 - dx } else { dx };
+                        let want = match rot {
+                            0 => px(mx, dy),
+                            1 => px(dy, h - 1 - mx),
+                            2 => px(w - 1 - mx, h - 1 - dy),
+                            _ => px(w - 1 - dy, mx),
+                        };
+                        assert_eq!(out[(dy * dw + dx) * 4..][..4], want[..], "rot {} espejo {} ({},{})", rot, mirror, dx, dy);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sharpen_matches_original_formula() {
+        let (w, h) = (61usize, 23usize);
+        let src = noise(w * h * 4);
+        let mut out = Vec::new();
+        apply_hd_sharpen(&src, &mut out, w, h);
+        for y in 0..h {
+            for x in 0..w {
+                for c in 0..4 {
+                    let i = (y * w + x) * 4 + c;
+                    let edge = x == 0 || y == 0 || x == w - 1 || y == h - 1 || c == 3;
+                    let want = if edge {
+                        src[i]
+                    } else {
+                        let k = src[i] as i32;
+                        let n = src[i - 4] as i32 + src[i + 4] as i32 + src[i - w * 4] as i32 + src[i + w * 4] as i32;
+                        (k + (((k * 4 - n) * 3) >> 5)).clamp(0, 255) as u8
+                    };
+                    assert_eq!(out[i], want);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn video_is_never_stretched() {
+        // Ventana con la proporción del video, salvo el redondeo: sin franjas
+        for h in [240, 333, 780, 1051, 2160] {
+            let w = (h as f64 * 998.0 / 2160.0).round() as i32;
+            assert_eq!(fit_video(w, h, 998, 2160), (0, 0, w, h));
+        }
+        // Media pantalla (Win+flecha), maximizada y horizontal: centrado y con su proporción
+        for (cw, ch, vw, vh) in [(960, 1040, 998, 2160), (1920, 1040, 998, 2160), (960, 1040, 2160, 998), (1920, 1080, 2160, 998)] {
+            let (x, y, w, h) = fit_video(cw, ch, vw, vh);
+            assert!(w == cw || h == ch, "debe tocar dos bordes");
+            assert!(x >= 0 && y >= 0 && x + w <= cw && y + h <= ch);
+            assert!(((cw - w) / 2 - x).abs() <= 1 && ((ch - h) / 2 - y).abs() <= 1, "centrado");
+            let error = (w as f64 / h as f64) / (vw as f64 / vh as f64) - 1.0;
+            assert!(error.abs() < 0.003, "{}x{}: deformado {:.4}", w, h, error);
+        }
+        // Tamaños mínimos (ventana recién creada o minimizada): no debe fallar
+        assert_eq!(fit_video(1, 1, 998, 2160), (0, 0, 1, 1));
+    }
+
+    #[test]
+    fn switches_only_change_what_is_needed() {
+        assert!(Switch::On.changes(false) && !Switch::On.changes(true));
+        assert!(Switch::Off.changes(true) && !Switch::Off.changes(false));
+        assert!(Switch::Toggle.changes(true) && Switch::Toggle.changes(false));
+    }
+
+    #[test]
+    fn screenshots_do_not_overwrite_each_other_and_report_failures() {
+        let dir = std::env::temp_dir().join(format!("umbral_captura_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let dib = vec![7u8; std::mem::size_of::<BitmapInfoHeader>() + 64];
+        let paths: Vec<PathBuf> = (0..3).map(|_| save_bmp(&dir, &dib).unwrap()).collect();
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 3, "{:?}", paths);
+        let bytes = fs::read(&paths[2]).unwrap();
+        assert_eq!(&bytes[..2], b"BM");
+        assert_eq!(u32::from_le_bytes(bytes[2..6].try_into().unwrap()) as usize, bytes.len());
+        assert_eq!(u32::from_le_bytes(bytes[10..14].try_into().unwrap()), 54);
+        assert_eq!(bytes[14..], dib[..]);
+        // Un archivo donde debería ir la carpeta: el fallo se informa
+        assert!(save_bmp(&paths[0], &dib).is_err());
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(pictures_dir().is_some_and(|d| d.is_absolute()));
+    }
+
+    #[test]
+    fn dpi_scaling_is_identity_at_100_percent() {
+        for v in [-24, -1, 0, 1, 7, 30, 224, 3840] {
+            assert_eq!(scale_dpi(v, 96, 96), v);
+        }
+        assert_eq!(scale_dpi(30, 144, 96), 45);
+        assert_eq!(scale_dpi(-12, 144, 96), -18);
+        assert_eq!(scale_dpi(1080, 96, 192), 540);
+    }
+
+    #[test]
+    fn window_is_brought_back_only_when_out_of_sight() {
+        let work = Rect { left: 0, top: 0, right: 1920, bottom: 1040 };
+        let rect = |l, t, w, h| Rect { left: l, top: t, right: l + w, bottom: t + h };
+        let pos = |r: Rect| (r.left, r.top, r.right - r.left, r.bottom - r.top);
+        assert_eq!(pos(keep_on_screen(rect(120, 60, 360, 780), work)), (120, 60, 360, 780));
+        assert_eq!(pos(keep_on_screen(rect(-200, 60, 360, 780), work)), (-200, 60, 360, 780));
+        assert_eq!(pos(keep_on_screen(rect(-2000, -1000, 360, 780), work)), (780, 130, 360, 780));
+        assert_eq!(pos(keep_on_screen(rect(1900, 60, 360, 780), work)), (780, 130, 360, 780));
+    }
+
+    #[link(name = "gdi32")]
+    extern "system" {
+        fn GetPixel(hdc: isize, x: i32, y: i32) -> u32;
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn ClientToScreen(hwnd: isize, lp_point: *mut Point) -> i32;
+        fn GetLayeredWindowAttributes(hwnd: isize, key: *mut u32, alpha: *mut u8, flags: *mut u32) -> i32;
+    }
+
+    const RED: u32 = 0x0000FF; // COLORREF: 0x00BBGGRR
+    const GREEN: u32 = 0x00FF00;
+    const BLUE: u32 = 0xFF0000;
+    const WHITE: u32 = 0xFFFFFF;
+    const BLACK: u32 = 0x000000;
+
+    /// Cuadro liso con una esquina de cada color.
+    fn quadrants(w: usize, h: usize) -> DecodedFrame {
+        let mut bgra = Vec::with_capacity(w * h * 4);
+        for y in 0..h {
+            for x in 0..w {
+                bgra.extend_from_slice(match (x < w / 2, y < h / 2) {
+                    (true, true) => &[0, 0, 255, 255],
+                    (false, true) => &[0, 255, 0, 255],
+                    (true, false) => &[255, 0, 0, 255],
+                    (false, false) => &[255, 255, 255, 255],
+                });
+            }
+        }
+        DecodedFrame { width: w as u32, height: h as u32, bgra }
+    }
+
+    /// La ventana real, vista desde fuera.
+    struct RealWindow(isize);
+
+    impl RealWindow {
+        fn outer(&self) -> Rect {
+            let mut r = Rect::default();
+            unsafe { GetWindowRect(self.0, &mut r) };
+            r
+        }
+
+        /// Área cliente en coordenadas de pantalla: `(x, y, ancho, alto)`.
+        fn client(&self) -> (i32, i32, i32, i32) {
+            let (mut r, mut p) = (Rect::default(), Point::default());
+            unsafe {
+                GetClientRect(self.0, &mut r);
+                ClientToScreen(self.0, &mut p);
+            }
+            (p.x, p.y, r.right, r.bottom)
+        }
+
+        fn monitor(&self) -> MonitorInfo {
+            unsafe { monitor_info(MonitorFromWindow(self.0, MONITOR_DEFAULTTONEAREST)).unwrap() }
+        }
+
+        fn alpha(&self) -> u8 {
+            let mut a = 0;
+            unsafe { GetLayeredWindowAttributes(self.0, null_mut(), &mut a, null_mut()) };
+            a
+        }
+
+        fn is_topmost(&self) -> bool {
+            const WS_EX_TOPMOST: i32 = 0x8;
+            unsafe { GetWindowLongW(self.0, GWL_EXSTYLE) & WS_EX_TOPMOST != 0 }
+        }
+
+        /// Colores a 3 px de cada esquina del rectángulo (dentro del área cliente).
+        fn corners(&self, (x, y, w, h): (i32, i32, i32, i32)) -> [u32; 4] {
+            unsafe {
+                let dc = GetDC(self.0);
+                let c = [(3, 3), (w - 4, 3), (3, h - 4), (w - 4, h - 4)].map(|(dx, dy)| GetPixel(dc, x + dx, y + dy));
+                ReleaseDC(self.0, dc);
+                c
+            }
+        }
+    }
+
+    /// Reintenta hasta 5 s: la ventana se dibuja y se ajusta por su cuenta.
+    fn eventually<T: std::fmt::Debug>(what: &str, mut state: impl FnMut() -> T, ok: impl Fn(&T) -> bool) {
+        let limit = Instant::now() + Duration::from_secs(5);
+        loop {
+            let now = state();
+            if ok(&now) {
+                return;
+            }
+            assert!(Instant::now() < limit, "{}: {:?}", what, now);
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    }
+
+    #[test]
+    #[ignore = "abre una ventana: corre en el CI con --include-ignored"]
+    fn the_real_window_behaves() {
+        const WM_SYSCOMMAND: u32 = 0x0112;
+        const SC_MAXIMIZE: usize = 0xF030;
+        const SC_RESTORE: usize = 0xF120;
+        const SC_MINIMIZE: usize = 0xF020;
+        let all = [RED, GREEN, BLUE, WHITE];
+
+        enable_dpi_awareness();
+        let cfg = AppConfig { x: 60, y: 40, width: 200, height: 400, opacity: 255, always_on_top: false, ..AppConfig::default() };
+        let running = Arc::new(AtomicBool::new(true));
+        let name = Arc::new(Mutex::new("Prueba".to_string()));
+        let ui = SharedUiState::new(name, None, running.clone(), Arc::default(), Arc::default(), Arc::default(), cfg);
+        let window_ui = ui.clone();
+        let window = std::thread::spawn(move || run_window_loop(window_ui));
+        eventually("no se abrió la ventana", || ui.hwnd.load(Ordering::Relaxed), |h| *h != 0);
+        let hwnd = ui.hwnd.load(Ordering::Relaxed);
+        let win = RealWindow(hwnd);
+        let system = |command: usize| unsafe { PostMessageW(hwnd, WM_SYSCOMMAND, command, 0) };
+        let api = |cmd: ApiCommand| {
+            ui.send_api_command(cmd);
+            ui.wait_api_commands(Duration::from_secs(5));
+        };
+        let shape = |win: &RealWindow| {
+            let (_, _, w, h) = win.client();
+            w as f64 / h as f64
+        };
+
+        // Vertical: la ventana toma la proporción del video y lo muestra de borde a borde
+        ui.push_frame(quadrants(100, 200));
+        eventually("proporción vertical", || shape(&win), |a| (a - 0.5).abs() < 0.01);
+        let full = |win: &RealWindow| (0, 0, win.client().2, win.client().3);
+        eventually("video a ventana completa", || win.corners(full(&win)), |c| *c == all);
+
+        // Acoplada a media pantalla: franjas negras, sin deformar
+        let work = win.monitor().rc_work;
+        let half = ((work.right - work.left) / 2, work.bottom - work.top);
+        unsafe { SetWindowPos(hwnd, 0, work.left, work.top, half.0, half.1, SWP_NOZORDER) };
+        let snapped = fit_video(half.0, half.1, 100, 200);
+        assert!(snapped.0 > 8, "la prueba necesita franjas: {:?}", snapped);
+        eventually("video acoplado", || win.corners(snapped), |c| *c == all);
+        assert_eq!(win.corners(full(&win)), [BLACK; 4]);
+
+        // Maximizada: ocupa exactamente el área de trabajo, también si el iPhone gira
+        system(SC_MAXIMIZE);
+        let whole = (work.left, work.top, work.right - work.left, work.bottom - work.top);
+        eventually("maximizada", || win.client(), |c| *c == whole);
+        println!("maximizada: ventana {:?}, cliente {:?}", win.outer(), win.client());
+        eventually("video maximizado", || win.corners(fit_video(whole.2, whole.3, 100, 200)), |c| *c == all);
+        ui.push_frame(quadrants(200, 100));
+        eventually("video girado", || win.corners(fit_video(whole.2, whole.3, 200, 100)), |c| *c == all);
+        assert_eq!(win.client(), whole);
+        system(SC_RESTORE);
+        eventually("proporción horizontal al restaurar", || shape(&win), |a| (a - 2.0).abs() < 0.03);
+        eventually("video restaurado", || win.corners(full(&win)), |c| *c == all);
+
+        // Los comandos de la API ya se ven en el estado al terminar la espera
+        api(ApiCommand::SetRotation(1));
+        api(ApiCommand::SetRotation(1));
+        assert_eq!(ui.snapshot().rotation, 1);
+        eventually("rotado 90°", || win.corners(full(&win)), |c| *c == [BLUE, RED, WHITE, GREEN]);
+        api(ApiCommand::SetRotation(0));
+
+        let before = win.outer();
+        api(ApiCommand::Fullscreen(Switch::On));
+        api(ApiCommand::Fullscreen(Switch::On));
+        let screen = win.monitor().rc_monitor;
+        assert_eq!(win.client(), (screen.left, screen.top, screen.right - screen.left, screen.bottom - screen.top));
+        api(ApiCommand::Fullscreen(Switch::Off));
+        assert_eq!((win.outer().left, win.outer().top), (before.left, before.top));
+
+        // Modo Fantasma: al salir, todo vuelve a como estaba
+        api(ApiCommand::Ghost(Switch::On));
+        assert_eq!((win.alpha(), win.is_topmost()), (178, true));
+        api(ApiCommand::Ghost(Switch::Off));
+        assert_eq!((win.alpha(), win.is_topmost()), (255, false));
+
+        // Cerrar minimizada y en Modo Fantasma: se guardan la posición y los ajustes de verdad
+        let normal = win.outer();
+        api(ApiCommand::Ghost(Switch::On));
+        system(SC_MINIMIZE);
+        eventually("minimizada", || unsafe { IsIconic(hwnd) }, |i| *i != 0);
+        api(ApiCommand::Close);
+        assert_eq!(window.join().unwrap(), Ok(()));
+        assert!(!running.load(Ordering::Relaxed));
+        let saved = AppConfig::load();
+        let _ = fs::remove_file(crate::config::config_path());
+        assert_eq!((saved.x, saved.y), (normal.left, normal.top));
+        assert_eq!((saved.width, saved.height), (normal.right - normal.left, (normal.bottom - normal.top).max(240)));
+        assert_eq!((saved.opacity, saved.always_on_top), (255, false));
+    }
+
+    #[test]
+    fn unresolved_problems_stay_visible() {
+        let flag = || Arc::new(AtomicBool::new(true));
+        let num = || Arc::new(AtomicU32::new(0));
+        let cfg = AppConfig { lang: Lang::Es, ..AppConfig::default() };
+        let ui = SharedUiState::new(Arc::new(Mutex::new("Umbral".into())), None, flag(), num(), num(), flag(), cfg);
+        let status = || ui.status_text.lock().unwrap().clone();
+        let es = tr(Lang::Es);
+        ui.report_issue(Issue::NoFairplay);
+        ui.report_issue(Issue::FairplaySession("-1".into()));
+        ui.report_issue(Issue::NoFfmpeg);
+        ui.show_progress(Progress::Receiving);
+        ui.show_idle(); // al desconectarse
+        assert_eq!(status(), es.no_fairplay);
+
+        *ui.issue.lock().unwrap() = None;
+        ui.show_progress(Progress::Receiving);
+        assert_eq!(status(), es.st_receiving);
+        ui.show_fairplay_failure("fp_setup() = -3".into());
+        ui.show_progress(Progress::Receiving);
+        assert_eq!(status(), "fairplay.dll falló: fp_setup() = -3");
+        ui.show_idle();
+        assert_eq!(status(), "fairplay.dll falló: fp_setup() = -3");
+        ui.clear_session_issue();
+        ui.show_idle();
+        assert_eq!(status(), es.waiting_status);
+
+        ui.report_issue(Issue::Port(7000, "error 10048".into()));
+        ui.report_issue(Issue::NoFairplay);
+        ui.clear_session_issue();
+        ui.show_idle();
+        assert!(status().contains("7000") && status().contains("(error 10048)"), "{}", status());
+        // Al cambiar de idioma se traduce también lo que ya estaba a la vista
+        ui.lang.store(Lang::En.to_u8(), Ordering::Relaxed);
+        ui.show_idle();
+        assert!(status().starts_with("Couldn't open"), "{}", status());
+        assert_eq!(*ui.window_title.lock().unwrap(), "Umbral iPhone");
+        ui.lang.store(Lang::Es.to_u8(), Ordering::Relaxed);
+        assert!(ui.display_banner().contains(es.no_network));
+    }
 }

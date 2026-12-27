@@ -2,10 +2,11 @@
 //! Anuncia `_airplay._tcp.local` y `_raop._tcp.local` en multicast `224.0.0.251:5353`
 //! usando WinSock2 `SO_REUSEADDR` para coexistir con el servicio mDNS nativo de Windows.
 
+use crate::net::{self, Ipv4Iface};
 use std::ffi::c_int;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddrV4, UdpSocket};
-use std::os::windows::io::FromRawSocket;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
+use std::os::windows::io::{AsRawSocket, FromRawSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -27,6 +28,8 @@ const SOCK_DGRAM: c_int = 2;
 const IPPROTO_UDP: c_int = 17;
 const SOL_SOCKET: c_int = 0xFFFF;
 const SO_REUSEADDR: c_int = 0x0004;
+const IPPROTO_IP: c_int = 0;
+const IP_MULTICAST_IF: c_int = 9;
 const INVALID_SOCKET: usize = usize::MAX;
 
 #[repr(C)]
@@ -51,10 +54,10 @@ extern "system" {
     fn closesocket(s: usize) -> c_int;
 }
 
+#[derive(Clone)]
 pub struct MdnsConfig {
     pub service_name: String,
     pub hostname: String,
-    pub local_ip: Ipv4Addr,
     pub airplay_port: u16,
     pub mac_colon: String,
     pub mac_plain: String,
@@ -78,7 +81,7 @@ pub fn detect_local_ipv4() -> Ipv4Addr {
     Ipv4Addr::new(127, 0, 0, 1)
 }
 
-fn create_mdns_socket(local_ip: Ipv4Addr) -> io::Result<UdpSocket> {
+fn create_mdns_socket() -> io::Result<UdpSocket> {
     // Inicializar WinSock mediante un bind temporal de std::net
     let _init = UdpSocket::bind("0.0.0.0:0")?;
 
@@ -121,62 +124,244 @@ fn create_mdns_socket(local_ip: Ipv4Addr) -> io::Result<UdpSocket> {
         }
 
         let udp = UdpSocket::from_raw_socket(raw as u64);
-        let _ = udp.join_multicast_v4(&MDNS_MULTICAST_IP, &local_ip);
         let _ = udp.join_multicast_v4(&MDNS_MULTICAST_IP, &Ipv4Addr::UNSPECIFIED);
         let _ = udp.set_multicast_ttl_v4(255);
         let _ = udp.set_multicast_loop_v4(true);
-        let _ = udp.set_read_timeout(Some(Duration::from_millis(200)));
+        udp.set_nonblocking(true)?;
         Ok(udp)
     }
 }
 
-/// Ejecuta el responder mDNS en segundo plano hasta que `running` sea `false`.
-pub fn run_mdns_responder(cfg: MdnsConfig, running: Arc<AtomicBool>) -> io::Result<()> {
-    let sock = create_mdns_socket(cfg.local_ip)?;
-    let multicast_dest = SocketAddrV4::new(MDNS_MULTICAST_IP, MDNS_PORT);
+/// Socket mDNS que habla por *todas* las interfaces activas, anunciando en cada una su propia IP.
+/// Así funciona aunque haya VPN, adaptadores virtuales, o cable y Wi-Fi a la vez.
+struct Responder {
+    sock: UdpSocket,
+    ifaces: Vec<Ipv4Iface>,
+}
 
-    let announce_pkt = build_announcement_packet(&cfg, 120);
-    // Ráfaga inicial de 3 anuncios para que el iPhone lo detecte al instante
-    for _ in 0..3 {
-        let _ = sock.send_to(&announce_pkt, multicast_dest);
-        std::thread::sleep(Duration::from_millis(250));
+impl Responder {
+    fn current_ifaces() -> Vec<Ipv4Iface> {
+        let list = net::list_ipv4_ifaces();
+        if !list.is_empty() {
+            return list;
+        }
+        // Sin tabla de interfaces: usar la de la ruta por defecto, si existe
+        let ip = detect_local_ipv4();
+        if ip.is_loopback() {
+            return Vec::new();
+        }
+        vec![Ipv4Iface { ip, mask: Ipv4Addr::UNSPECIFIED }]
     }
 
-    let mut last_periodic = Instant::now();
-    let mut buf = [0u8; 4096];
-
-    while running.load(Ordering::Relaxed) {
-        if last_periodic.elapsed() >= Duration::from_secs(20) {
-            let _ = sock.send_to(&announce_pkt, multicast_dest);
-            last_periodic = Instant::now();
+    /// (Re)une el grupo multicast en cada interfaz. Repetirlo es inocuo si ya era miembro.
+    fn join_all(&self) {
+        for i in &self.ifaces {
+            let _ = self.sock.join_multicast_v4(&MDNS_MULTICAST_IP, &i.ip);
         }
+    }
 
-        match sock.recv_from(&mut buf) {
-            Ok((n, src)) if n >= 12 => {
-                let flags = u16::from_be_bytes([buf[2], buf[3]]);
-                let is_query = (flags & 0x8000) == 0;
-                if is_query && query_matches_airplay(&buf[..n], &cfg) {
-                    // Responder por multicast y también unicast si viene de puerto != 5353
-                    let _ = sock.send_to(&announce_pkt, multicast_dest);
-                    if src.port() != MDNS_PORT {
-                        let _ = sock.send_to(&announce_pkt, src);
+    /// Relee las interfaces. Devuelve `true` si cambiaron.
+    fn refresh(&mut self) -> bool {
+        let now = Self::current_ifaces();
+        if now == self.ifaces {
+            return false;
+        }
+        for old in self.ifaces.iter().filter(|i| !now.contains(i)) {
+            let _ = self.sock.leave_multicast_v4(&MDNS_MULTICAST_IP, &old.ip);
+        }
+        self.ifaces = now;
+        self.join_all();
+        true
+    }
+
+    fn multicast(&self, iface: &Ipv4Iface, pkt: &[u8]) {
+        let addr = u32::from_ne_bytes(iface.ip.octets());
+        unsafe {
+            setsockopt(
+                self.sock.as_raw_socket() as usize,
+                IPPROTO_IP,
+                IP_MULTICAST_IF,
+                (&addr as *const u32) as *const u8,
+                std::mem::size_of::<u32>() as c_int,
+            );
+        }
+        let _ = self.sock.send_to(pkt, SocketAddrV4::new(MDNS_MULTICAST_IP, MDNS_PORT));
+    }
+
+    fn announce(&self, cfg: &MdnsConfig, ttl: u32) {
+        for i in &self.ifaces {
+            self.multicast(i, &build_announcement_packet(cfg, i.ip, ttl));
+        }
+    }
+
+    /// Contesta por la interfaz desde la que preguntaron (o por todas, si no se puede saber).
+    fn answer(&self, cfg: &MdnsConfig, src: SocketAddr) {
+        let from = match src.ip() {
+            IpAddr::V4(ip) => ip,
+            IpAddr::V6(_) => Ipv4Addr::UNSPECIFIED,
+        };
+        let direct = self.ifaces.iter().find(|i| i.contains(from));
+        match direct {
+            Some(i) => self.multicast(i, &build_announcement_packet(cfg, i.ip, 120)),
+            None => self.announce(cfg, 120),
+        }
+        // Unicast además del multicast si la consulta viene de un puerto distinto de 5353
+        if src.port() != MDNS_PORT {
+            if let Some(i) = direct.or(self.ifaces.first()) {
+                let _ = self.sock.send_to(&build_announcement_packet(cfg, i.ip, 120), src);
+            }
+        }
+    }
+
+    /// Próximo paquete recibido antes de `timeout`.
+    fn recv(&self, buf: &mut [u8], timeout: Duration) -> Option<(usize, SocketAddr)> {
+        match net::wait_one(self.sock.as_raw_socket(), timeout) {
+            Ok(true) => self.sock.recv_from(buf).ok().filter(|(n, _)| *n >= 12),
+            Ok(false) => None,
+            Err(_) => {
+                std::thread::sleep(Duration::from_millis(50));
+                None
+            }
+        }
+    }
+
+    /// Pregunta si otro equipo de la red ya usa `name` (con otro nombre de host).
+    fn name_taken(&self, cfg: &MdnsConfig, name: &str) -> bool {
+        let instance = format!("{}._airplay._tcp.local", name);
+        let query = build_query_packet(&instance);
+        let own_host = format!("{}.local", cfg.hostname);
+        let mut buf = [0u8; 4096];
+        for _ in 0..2 {
+            for i in &self.ifaces {
+                self.multicast(i, &query);
+            }
+            let until = Instant::now() + Duration::from_millis(200);
+            while let Some(left) = until.checked_duration_since(Instant::now()) {
+                if let Some((n, _)) = self.recv(&mut buf, left) {
+                    if service_owner(&buf[..n], &instance)
+                        .is_some_and(|host| !host.eq_ignore_ascii_case(&own_host))
+                    {
+                        return true;
                     }
                 }
             }
-            Err(e)
-                if e.kind() == io::ErrorKind::WouldBlock
-                    || e.kind() == io::ErrorKind::TimedOut => {}
-            Err(_) => {
-                std::thread::sleep(Duration::from_millis(50));
+        }
+        false
+    }
+}
+
+/// Avisos del responder a la app.
+pub enum MdnsEvent {
+    /// Nombre definitivo con el que se ve este equipo en "Duplicar pantalla".
+    NameChosen(String),
+    /// La red cambió; `None` = sin red.
+    NetworkChanged(Option<Ipv4Addr>),
+}
+
+/// IP que se muestra en la ventana: la de la ruta por defecto o, en su defecto, la primera activa.
+fn display_ip(ifaces: &[Ipv4Iface]) -> Option<Ipv4Addr> {
+    let main = detect_local_ipv4();
+    ifaces
+        .iter()
+        .find(|i| i.ip == main)
+        .or(ifaces.first())
+        .map(|i| i.ip)
+}
+
+/// Ejecuta el responder mDNS en segundo plano hasta que `running` sea `false`.
+pub fn run_mdns_responder(
+    mut cfg: MdnsConfig,
+    running: Arc<AtomicBool>,
+    on_event: &dyn Fn(MdnsEvent),
+) -> io::Result<()> {
+    let mut resp = Responder {
+        sock: create_mdns_socket()?,
+        ifaces: Vec::new(),
+    };
+    resp.refresh();
+    on_event(MdnsEvent::NetworkChanged(display_ip(&resp.ifaces)));
+
+    // Dos equipos no pueden anunciar el mismo nombre: el segundo agrega el suyo propio.
+    if resp.name_taken(&cfg, &cfg.service_name) {
+        let suffix = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "2".into());
+        cfg.service_name = format!("{} ({})", cfg.service_name, suffix);
+        println!("[mDNS] Nombre en uso por otro equipo; se usará \"{}\"", cfg.service_name);
+        on_event(MdnsEvent::NameChosen(cfg.service_name.clone()));
+    }
+
+    // Ráfaga de 3 anuncios (sin dejar de atender consultas) para que el iPhone lo detecte al instante
+    const BURST_GAP: Duration = Duration::from_millis(250);
+    let mut burst_left = 3u32;
+    let mut next_announce = Instant::now();
+    let mut next_refresh = Instant::now() + Duration::from_secs(3);
+    let mut buf = [0u8; 4096];
+
+    while running.load(Ordering::Relaxed) {
+        let now = Instant::now();
+        if now >= next_refresh {
+            next_refresh = now + Duration::from_secs(3);
+            if resp.refresh() {
+                on_event(MdnsEvent::NetworkChanged(display_ip(&resp.ifaces)));
+                burst_left = 3;
+                next_announce = now;
             }
-            Ok(_) => {}
+        }
+        if now >= next_announce {
+            // Tras suspender el equipo Windows puede perder la suscripción sin cambiar de IP
+            resp.join_all();
+            resp.announce(&cfg, 120);
+            burst_left = burst_left.saturating_sub(1);
+            next_announce = now + if burst_left > 0 { BURST_GAP } else { Duration::from_secs(20) };
+        }
+
+        let wait = next_announce
+            .min(next_refresh)
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_millis(200));
+        if let Some((n, src)) = resp.recv(&mut buf, wait) {
+            let flags = u16::from_be_bytes([buf[2], buf[3]]);
+            let is_query = (flags & 0x8000) == 0;
+            if is_query && query_matches_airplay(&buf[..n], &cfg) {
+                resp.answer(&cfg, src);
+            }
         }
     }
 
     // Paquete Goodbye (TTL = 0) al cerrar la app
-    let goodbye = build_announcement_packet(&cfg, 0);
-    let _ = sock.send_to(&goodbye, multicast_dest);
+    resp.announce(&cfg, 0);
     Ok(())
+}
+
+fn build_query_packet(name: &str) -> Vec<u8> {
+    let mut out = vec![0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+    write_dns_name(&mut out, name);
+    out.extend_from_slice(&TYPE_ANY.to_be_bytes());
+    out.extend_from_slice(&CLASS_IN.to_be_bytes());
+    out
+}
+
+/// Host que declara (registro SRV vigente) ser dueño de `instance` en una respuesta mDNS.
+fn service_owner(pkt: &[u8], instance: &str) -> Option<String> {
+    let word = |p: usize| Some(u16::from_be_bytes([*pkt.get(p)?, *pkt.get(p + 1)?]));
+    if word(2)? & 0x8000 == 0 {
+        return None;
+    }
+    let records = word(6)? as usize + word(8)? as usize + word(10)? as usize;
+    let mut pos = 12usize;
+    for _ in 0..word(4)? {
+        pos = parse_dns_name(pkt, pos)?.1 + 4;
+    }
+    for _ in 0..records.min(64) {
+        let (name, p) = parse_dns_name(pkt, pos)?;
+        let (rtype, len) = (word(p)?, word(p + 8)? as usize);
+        let ttl_is_zero = word(p + 4)? == 0 && word(p + 6)? == 0;
+        let data = p + 10;
+        if rtype == TYPE_SRV && !ttl_is_zero && name.eq_ignore_ascii_case(instance) {
+            return parse_dns_name(pkt, data + 6).map(|(host, _)| host);
+        }
+        pos = data + len;
+    }
+    None
 }
 
 fn query_matches_airplay(pkt: &[u8], cfg: &MdnsConfig) -> bool {
@@ -288,7 +473,7 @@ fn encode_srv(port: u16, target_fqdn: &str) -> Vec<u8> {
 }
 
 /// Construye el paquete de respuesta mDNS con todos los registros `_airplay._tcp` y `_raop._tcp`.
-pub fn build_announcement_packet(cfg: &MdnsConfig, ttl: u32) -> Vec<u8> {
+pub fn build_announcement_packet(cfg: &MdnsConfig, ip: Ipv4Addr, ttl: u32) -> Vec<u8> {
     let host_fqdn = format!("{}.local", cfg.hostname);
     let airplay_instance = format!("{}._airplay._tcp.local", cfg.service_name);
     let raop_instance = format!("{}@{}._raop._tcp.local", cfg.mac_plain, cfg.service_name);
@@ -381,7 +566,7 @@ pub fn build_announcement_packet(cfg: &MdnsConfig, ttl: u32) -> Vec<u8> {
         TYPE_A,
         CLASS_IN_FLUSH,
         ttl,
-        &cfg.local_ip.octets(),
+        &ip.octets(),
     );
 
     out
@@ -391,21 +576,41 @@ pub fn build_announcement_packet(cfg: &MdnsConfig, ttl: u32) -> Vec<u8> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn builds_valid_mdns_airplay_packet() {
-        let cfg = MdnsConfig {
+    fn sample() -> MdnsConfig {
+        MdnsConfig {
             service_name: "Umbral iPhone".into(),
-            hostname: "umbral-iphone".into(),
-            local_ip: Ipv4Addr::new(192, 168, 1, 50),
+            hostname: "umbral-iphone-ddeeff".into(),
             airplay_port: 7000,
             mac_colon: "AA:BB:CC:DD:EE:FF".into(),
             mac_plain: "AABBCCDDEEFF".into(),
             pk_hex: "00".repeat(32),
             pi_uuid: "b08f5a79-db29-4384-b456-a4784d9e6055".into(),
-        };
-        let pkt = build_announcement_packet(&cfg, 120);
+        }
+    }
+
+    #[test]
+    fn builds_valid_mdns_airplay_packet() {
+        let pkt = build_announcement_packet(&sample(), Ipv4Addr::new(192, 168, 1, 50), 120);
         assert!(pkt.len() > 200);
         assert_eq!(u16::from_be_bytes([pkt[2], pkt[3]]), 0x8400);
         assert_eq!(u16::from_be_bytes([pkt[6], pkt[7]]), 9);
+        assert!(pkt.ends_with(&[192, 168, 1, 50]));
+    }
+
+    #[test]
+    fn detects_who_owns_a_service_name() {
+        let ip = Ipv4Addr::new(192, 168, 1, 50);
+        let instance = "umbral iphone._airplay._tcp.local";
+        let pkt = build_announcement_packet(&sample(), ip, 120);
+        assert_eq!(service_owner(&pkt, instance).as_deref(), Some("umbral-iphone-ddeeff.local"));
+        assert_eq!(service_owner(&pkt, "Otro._airplay._tcp.local"), None);
+        // Un equipo que se despide (TTL 0) ya no es dueño; una consulta tampoco cuenta
+        assert_eq!(service_owner(&build_announcement_packet(&sample(), ip, 0), instance), None);
+        assert_eq!(service_owner(&build_query_packet(instance), instance), None);
+        assert!(query_matches_airplay(&build_query_packet(instance), &sample()));
+        // Paquetes cortados: nunca debe fallar
+        for n in 0..pkt.len() {
+            let _ = service_owner(&pkt[..n], instance);
+        }
     }
 }

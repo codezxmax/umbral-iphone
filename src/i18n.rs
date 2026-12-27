@@ -105,6 +105,23 @@ impl Lang {
 
 pub struct Strings {
     pub waiting_status: &'static str,
+    pub no_fairplay: &'static str,
+    pub no_ffmpeg: &'static str,
+    pub toast_no_ffmpeg: &'static str,
+    pub toast_no_audio: &'static str,
+    pub no_network: &'static str,
+    pub toast_cap_not_saved: &'static str,
+    pub toast_cap_failed: &'static str,
+    pub st_connected: &'static str,
+    pub st_verified: &'static str,
+    pub st_receiving: &'static str,
+    pub title_auth: &'static str,
+    pub title_ready: &'static str,
+    pub title_fairplay: &'static str,
+    pub err_fairplay: &'static str,
+    pub err_decoder: &'static str,
+    pub err_discovery: &'static str,
+    pub err_port: &'static str,
     pub guide_body: &'static str,
     pub menu_pin: &'static str,
     pub menu_ghost: &'static str,
@@ -153,6 +170,18 @@ pub struct Strings {
     pub btn_mute: &'static str,
 }
 
+/// Reemplaza cada `{}` de `template`, en orden, por los valores dados.
+pub fn fill(template: &str, args: &[&str]) -> String {
+    let mut out = String::with_capacity(template.len() + 32);
+    let mut parts = template.split("{}");
+    out.push_str(parts.next().unwrap_or(""));
+    for (i, part) in parts.enumerate() {
+        out.push_str(args.get(i).copied().unwrap_or(""));
+        out.push_str(part);
+    }
+    out
+}
+
 pub fn tr(lang: Lang) -> &'static Strings {
     match lang {
         Lang::Es => &ES,
@@ -168,6 +197,23 @@ pub fn tr(lang: Lang) -> &'static Strings {
 
 static ES: Strings = Strings {
     waiting_status: "AirPlay listo — esperando iPhone...",
+    no_fairplay: "Falta fairplay.dll: el iPhone no podrá conectar. Cópiala junto al .exe y reinicia.",
+    no_ffmpeg: "AirPlay listo, pero sin audio: falta ffmpeg.",
+    toast_no_ffmpeg: "Sin audio: falta ffmpeg",
+    toast_no_audio: "Sin audio",
+    no_network: "sin red",
+    toast_cap_not_saved: "Copiada (Ctrl+V); no se pudo guardar",
+    toast_cap_failed: "No se pudo guardar la captura",
+    st_connected: "iPhone conectado ({}) — autenticando...",
+    st_verified: "iPhone verificado. Esperando FairPlay...",
+    st_receiving: "Recibiendo video...",
+    title_auth: "Autenticando...",
+    title_ready: "AirPlay listo",
+    title_fairplay: "Requiere FairPlay",
+    err_fairplay: "fairplay.dll falló: {}",
+    err_decoder: "No se pudo iniciar el decodificador de video: {}",
+    err_discovery: "No se pudo anunciar este PC en la red (UDP 5353): {}",
+    err_port: "No se pudo abrir el puerto TCP {} de AirPlay ({}). ¿Hay otro receptor abierto?",
     guide_body: "1. Conecta tu iPhone al mismo Wi-Fi.\n\
                  2. Centro de Control → Duplicar pantalla.\n\
                  3. Selecciona \"Umbral iPhone\".\n\n\
@@ -223,6 +269,23 @@ static ES: Strings = Strings {
 
 static EN: Strings = Strings {
     waiting_status: "AirPlay ready — waiting for iPhone...",
+    no_fairplay: "fairplay.dll is missing: the iPhone can't connect. Copy it next to the .exe and restart.",
+    no_ffmpeg: "AirPlay ready, but no audio: ffmpeg is missing.",
+    toast_no_ffmpeg: "No audio: ffmpeg is missing",
+    toast_no_audio: "No audio",
+    no_network: "no network",
+    toast_cap_not_saved: "Copied (Ctrl+V); couldn't save the file",
+    toast_cap_failed: "Couldn't save the screenshot",
+    st_connected: "iPhone connected ({}) — authenticating...",
+    st_verified: "iPhone verified. Waiting for FairPlay...",
+    st_receiving: "Receiving video...",
+    title_auth: "Authenticating...",
+    title_ready: "AirPlay ready",
+    title_fairplay: "FairPlay required",
+    err_fairplay: "fairplay.dll failed: {}",
+    err_decoder: "Couldn't start the video decoder: {}",
+    err_discovery: "Couldn't announce this PC on the network (UDP 5353): {}",
+    err_port: "Couldn't open AirPlay TCP port {} ({}). Is another receiver running?",
     guide_body: "1. Connect your iPhone to the same Wi-Fi.\n\
                  2. Open Control Center → Screen Mirroring.\n\
                  3. Select \"Umbral iPhone\".\n\n\
@@ -278,6 +341,23 @@ static EN: Strings = Strings {
 
 static PT: Strings = Strings {
     waiting_status: "AirPlay pronto — aguardando iPhone...",
+    no_fairplay: "Falta fairplay.dll: o iPhone não conseguirá conectar. Copie-a para junto do .exe e reinicie.",
+    no_ffmpeg: "AirPlay pronto, mas sem áudio: falta o ffmpeg.",
+    toast_no_ffmpeg: "Sem áudio: falta o ffmpeg",
+    toast_no_audio: "Sem áudio",
+    no_network: "sem rede",
+    toast_cap_not_saved: "Copiada (Ctrl+V); falha ao salvar",
+    toast_cap_failed: "Não foi possível salvar a captura",
+    st_connected: "iPhone conectado ({}) — autenticando...",
+    st_verified: "iPhone verificado. Aguardando FairPlay...",
+    st_receiving: "Recebendo vídeo...",
+    title_auth: "Autenticando...",
+    title_ready: "AirPlay pronto",
+    title_fairplay: "Requer FairPlay",
+    err_fairplay: "fairplay.dll falhou: {}",
+    err_decoder: "Não foi possível iniciar o decodificador de vídeo: {}",
+    err_discovery: "Não foi possível anunciar este PC na rede (UDP 5353): {}",
+    err_port: "Não foi possível abrir a porta TCP {} do AirPlay ({}). Há outro receptor aberto?",
     guide_body: "1. Conecte seu iPhone ao mesmo Wi-Fi.\n\
                  2. Central de Controle → Espelhar Tela.\n\
                  3. Selecione \"Umbral iPhone\".\n\n\
@@ -333,6 +413,23 @@ static PT: Strings = Strings {
 
 static FR: Strings = Strings {
     waiting_status: "AirPlay prêt — en attente d'un iPhone...",
+    no_fairplay: "fairplay.dll manquante : l'iPhone ne pourra pas se connecter. Copiez-la près du .exe et relancez.",
+    no_ffmpeg: "AirPlay prêt, mais sans son : ffmpeg manquant.",
+    toast_no_ffmpeg: "Pas de son : ffmpeg manquant",
+    toast_no_audio: "Pas de son",
+    no_network: "hors réseau",
+    toast_cap_not_saved: "Copiée (Ctrl+V), mais non enregistrée",
+    toast_cap_failed: "Capture non enregistrée",
+    st_connected: "iPhone connecté ({}) — authentification...",
+    st_verified: "iPhone vérifié. En attente de FairPlay...",
+    st_receiving: "Réception de la vidéo...",
+    title_auth: "Authentification...",
+    title_ready: "AirPlay prêt",
+    title_fairplay: "FairPlay requis",
+    err_fairplay: "Échec de fairplay.dll : {}",
+    err_decoder: "Impossible de démarrer le décodeur vidéo : {}",
+    err_discovery: "Impossible d'annoncer ce PC sur le réseau (UDP 5353) : {}",
+    err_port: "Impossible d'ouvrir le port TCP {} d'AirPlay ({}). Un autre récepteur est-il ouvert ?",
     guide_body: "1. Connectez votre iPhone au même Wi-Fi.\n\
                  2. Centre de contrôle → Recopie de l'écran.\n\
                  3. Sélectionnez \"Umbral iPhone\".\n\n\
@@ -388,6 +485,23 @@ static FR: Strings = Strings {
 
 static DE: Strings = Strings {
     waiting_status: "AirPlay bereit — warte auf iPhone...",
+    no_fairplay: "fairplay.dll fehlt: Das iPhone kann sich nicht verbinden. Neben die .exe kopieren und neu starten.",
+    no_ffmpeg: "AirPlay bereit, aber ohne Ton: ffmpeg fehlt.",
+    toast_no_ffmpeg: "Kein Ton: ffmpeg fehlt",
+    toast_no_audio: "Kein Ton",
+    no_network: "kein Netzwerk",
+    toast_cap_not_saved: "Kopiert (Ctrl+V), nicht gespeichert",
+    toast_cap_failed: "Screenshot nicht gespeichert",
+    st_connected: "iPhone verbunden ({}) — Authentifizierung...",
+    st_verified: "iPhone verifiziert. Warte auf FairPlay...",
+    st_receiving: "Video wird empfangen...",
+    title_auth: "Authentifizierung...",
+    title_ready: "AirPlay bereit",
+    title_fairplay: "FairPlay erforderlich",
+    err_fairplay: "fairplay.dll fehlgeschlagen: {}",
+    err_decoder: "Video-Decoder konnte nicht gestartet werden: {}",
+    err_discovery: "Dieser PC konnte im Netzwerk nicht angekündigt werden (UDP 5353): {}",
+    err_port: "AirPlay-Port TCP {} konnte nicht geöffnet werden ({}). Läuft ein anderer Empfänger?",
     guide_body: "1. Verbinde dein iPhone mit demselben WLAN.\n\
                  2. Kontrollzentrum → Bildschirmsynchronisierung.\n\
                  3. Wähle \"Umbral iPhone\".\n\n\
@@ -443,6 +557,23 @@ static DE: Strings = Strings {
 
 static IT: Strings = Strings {
     waiting_status: "AirPlay pronto — in attesa di iPhone...",
+    no_fairplay: "Manca fairplay.dll: l'iPhone non potrà connettersi. Copiala accanto al .exe e riavvia.",
+    no_ffmpeg: "AirPlay pronto, ma senza audio: manca ffmpeg.",
+    toast_no_ffmpeg: "Senza audio: manca ffmpeg",
+    toast_no_audio: "Senza audio",
+    no_network: "nessuna rete",
+    toast_cap_not_saved: "Copiato (Ctrl+V), ma non salvato",
+    toast_cap_failed: "Screenshot non salvato",
+    st_connected: "iPhone connesso ({}) — autenticazione...",
+    st_verified: "iPhone verificato. In attesa di FairPlay...",
+    st_receiving: "Ricezione video...",
+    title_auth: "Autenticazione...",
+    title_ready: "AirPlay pronto",
+    title_fairplay: "FairPlay richiesto",
+    err_fairplay: "Errore di fairplay.dll: {}",
+    err_decoder: "Impossibile avviare il decodificatore video: {}",
+    err_discovery: "Impossibile annunciare questo PC in rete (UDP 5353): {}",
+    err_port: "Impossibile aprire la porta TCP {} di AirPlay ({}). C'è un altro ricevitore aperto?",
     guide_body: "1. Collega l'iPhone allo stesso Wi-Fi.\n\
                  2. Centro di Controllo → Duplica schermo.\n\
                  3. Seleziona \"Umbral iPhone\".\n\n\
@@ -498,6 +629,23 @@ static IT: Strings = Strings {
 
 static JA: Strings = Strings {
     waiting_status: "AirPlay 待機中 — iPhone を接続してください...",
+    no_fairplay: "fairplay.dll がないため iPhone は接続できません。.exe と同じ場所に置いて再起動してください。",
+    no_ffmpeg: "AirPlay 準備完了（音声なし: ffmpeg が必要）",
+    toast_no_ffmpeg: "音声なし: ffmpeg が必要",
+    toast_no_audio: "音声なし",
+    no_network: "ネットワークなし",
+    toast_cap_not_saved: "コピー済み (Ctrl+V)、保存は失敗しました",
+    toast_cap_failed: "保存できませんでした",
+    st_connected: "iPhone が接続しました ({}) — 認証中...",
+    st_verified: "iPhone を確認しました。FairPlay を待っています...",
+    st_receiving: "映像を受信中...",
+    title_auth: "認証中...",
+    title_ready: "AirPlay 待機中",
+    title_fairplay: "FairPlay が必要です",
+    err_fairplay: "fairplay.dll のエラー: {}",
+    err_decoder: "映像デコーダーを開始できません: {}",
+    err_discovery: "この PC をネットワークに公開できません (UDP 5353): {}",
+    err_port: "AirPlay の TCP ポート {} を開けません ({})。他の受信アプリが起動していませんか？",
     guide_body: "1. iPhone を同じ Wi-Fi に接続します。\n\
                  2. コントロールセンター → 画面ミラーリング。\n\
                  3. \"Umbral iPhone\" を選択します。\n\n\
@@ -553,6 +701,23 @@ static JA: Strings = Strings {
 
 static ZH: Strings = Strings {
     waiting_status: "AirPlay 就绪 — 等待 iPhone 连接...",
+    no_fairplay: "缺少 fairplay.dll，iPhone 无法连接。请将其放在 .exe 旁边并重新启动。",
+    no_ffmpeg: "AirPlay 已就绪，但没有声音：缺少 ffmpeg。",
+    toast_no_ffmpeg: "没有声音：缺少 ffmpeg",
+    toast_no_audio: "没有声音",
+    no_network: "无网络",
+    toast_cap_not_saved: "已复制 (Ctrl+V)，但保存失败",
+    toast_cap_failed: "截图保存失败",
+    st_connected: "iPhone 已连接 ({}) — 正在验证...",
+    st_verified: "iPhone 已验证，正在等待 FairPlay...",
+    st_receiving: "正在接收视频...",
+    title_auth: "正在验证...",
+    title_ready: "AirPlay 就绪",
+    title_fairplay: "需要 FairPlay",
+    err_fairplay: "fairplay.dll 出错：{}",
+    err_decoder: "无法启动视频解码器：{}",
+    err_discovery: "无法在网络上公布此电脑 (UDP 5353)：{}",
+    err_port: "无法打开 AirPlay 的 TCP 端口 {} ({})。是否有其他接收端正在运行？",
     guide_body: "1. 将 iPhone 连接到同一 Wi-Fi。\n\
                  2. 打开控制中心 → 屏幕镜像。\n\
                  3. 选择 \"Umbral iPhone\"。\n\n\
@@ -605,3 +770,42 @@ static ZH: Strings = Strings {
     btn_vol: "音量",
     btn_mute: "静音",
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fill_replaces_placeholders_in_order() {
+        assert_eq!(fill("TCP {}: {}", &["7000", "ocupado"]), "TCP 7000: ocupado");
+        // Un valor que contenga "{}" no debe volver a interpretarse
+        assert_eq!(fill("a {} b {}", &["{}", "x"]), "a {} b x");
+        assert_eq!(fill("sin huecos", &["x"]), "sin huecos");
+        assert_eq!(fill("falta {}", &[]), "falta ");
+    }
+
+    #[test]
+    fn every_language_uses_the_same_placeholders() {
+        let count = |t: &str| t.matches("{}").count();
+        for code in ["es", "en", "pt", "fr", "de", "it", "ja", "zh"] {
+            let s = tr(Lang::from_code(code).unwrap());
+            for (text, holes) in [
+                (s.st_connected, 1),
+                (s.err_fairplay, 1),
+                (s.err_decoder, 1),
+                (s.err_discovery, 1),
+                (s.err_port, 2),
+                (s.st_verified, 0),
+                (s.st_receiving, 0),
+                (s.title_auth, 0),
+                (s.title_ready, 0),
+                (s.title_fairplay, 0),
+                (s.toast_cap_not_saved, 0),
+                (s.toast_cap_failed, 0),
+            ] {
+                assert!(!text.is_empty(), "{}", code);
+                assert_eq!(count(text), holes, "{}: {}", code, text);
+            }
+        }
+    }
+}

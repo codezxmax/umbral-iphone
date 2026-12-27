@@ -2,7 +2,11 @@
 ; Copyright (c) 2026 codezxmax — MIT License
 
 #define MyAppName "Umbral iPhone"
-#define MyAppVersion "1.0.0"
+; La versión se lee de Cargo.toml: la app y el instalador siempre dicen la misma
+#define MyAppVersion ReadIni(AddBackslash(SourcePath) + "..\Cargo.toml", "package", "version", "")
+#if MyAppVersion == ""
+  #error No se pudo leer la version de Cargo.toml
+#endif
 #define MyAppPublisher "codezxmax"
 #define MyAppURL "https://github.com/codezxmax/umbral-iphone"
 #define MyAppExeName "umbral-iphone.exe"
@@ -39,9 +43,25 @@ Name: "german"; MessagesFile: "compiler:Languages\German.isl"
 Name: "italian"; MessagesFile: "compiler:Languages\Italian.isl"
 Name: "japanese"; MessagesFile: "compiler:Languages\Japanese.isl"
 
+[CustomMessages]
+spanish.FirewallTask=Permitir AirPlay en el Firewall de Windows (mDNS, TCP 7000/7100, UDP 7011/7012)
+spanish.FirewallGroup=Red / Wi-Fi
+english.FirewallTask=Allow AirPlay through Windows Firewall (mDNS, TCP 7000/7100, UDP 7011/7012)
+english.FirewallGroup=Network / Wi-Fi
+portuguese.FirewallTask=Permitir o AirPlay no Firewall do Windows (mDNS, TCP 7000/7100, UDP 7011/7012)
+portuguese.FirewallGroup=Rede / Wi-Fi
+french.FirewallTask=Autoriser AirPlay dans le pare-feu Windows (mDNS, TCP 7000/7100, UDP 7011/7012)
+french.FirewallGroup=Réseau / Wi-Fi
+german.FirewallTask=AirPlay in der Windows-Firewall zulassen (mDNS, TCP 7000/7100, UDP 7011/7012)
+german.FirewallGroup=Netzwerk / WLAN
+italian.FirewallTask=Consenti AirPlay nel firewall di Windows (mDNS, TCP 7000/7100, UDP 7011/7012)
+italian.FirewallGroup=Rete / Wi-Fi
+japanese.FirewallTask=Windows ファイアウォールで AirPlay を許可する (mDNS, TCP 7000/7100, UDP 7011/7012)
+japanese.FirewallGroup=ネットワーク / Wi-Fi
+
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
-Name: "firewall"; Description: "Permitir AirPlay en el Firewall de Windows (mDNS, TCP 7000/7100, UDP 7011)"; GroupDescription: "Red / Wi-Fi"
+Name: "firewall"; Description: "{cm:FirewallTask}"; GroupDescription: "{cm:FirewallGroup}"
 
 [Files]
 Source: "..\target\release\umbral-iphone.exe"; DestDir: "{app}"; Flags: ignoreversion
