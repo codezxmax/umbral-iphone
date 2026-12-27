@@ -3383,11 +3383,11 @@ mod tests {
         ui.show_idle();
         assert_eq!(status(), es.waiting_status);
 
-        ui.report_issue(Issue::Port(7000, "ocupado".into()));
+        ui.report_issue(Issue::Port(7000, "error 10048".into()));
         ui.report_issue(Issue::NoFairplay);
         ui.clear_session_issue();
         ui.show_idle();
-        assert!(status().contains("7000") && status().ends_with("ocupado"), "{}", status());
+        assert!(status().contains("7000") && status().contains("(error 10048)"), "{}", status());
         // Al cambiar de idioma se traduce también lo que ya estaba a la vista
         ui.lang.store(Lang::En.to_u8(), Ordering::Relaxed);
         ui.show_idle();

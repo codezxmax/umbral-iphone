@@ -213,7 +213,7 @@ static ES: Strings = Strings {
     err_fairplay: "fairplay.dll falló: {}",
     err_decoder: "No se pudo iniciar el decodificador de video: {}",
     err_discovery: "No se pudo anunciar este PC en la red (UDP 5353): {}",
-    err_port: "No se pudo abrir el puerto TCP {} de AirPlay: {}",
+    err_port: "No se pudo abrir el puerto TCP {} de AirPlay ({}). ¿Hay otro receptor abierto?",
     guide_body: "1. Conecta tu iPhone al mismo Wi-Fi.\n\
                  2. Centro de Control → Duplicar pantalla.\n\
                  3. Selecciona \"Umbral iPhone\".\n\n\
@@ -285,7 +285,7 @@ static EN: Strings = Strings {
     err_fairplay: "fairplay.dll failed: {}",
     err_decoder: "Couldn't start the video decoder: {}",
     err_discovery: "Couldn't announce this PC on the network (UDP 5353): {}",
-    err_port: "Couldn't open AirPlay TCP port {}: {}",
+    err_port: "Couldn't open AirPlay TCP port {} ({}). Is another receiver running?",
     guide_body: "1. Connect your iPhone to the same Wi-Fi.\n\
                  2. Open Control Center → Screen Mirroring.\n\
                  3. Select \"Umbral iPhone\".\n\n\
@@ -357,7 +357,7 @@ static PT: Strings = Strings {
     err_fairplay: "fairplay.dll falhou: {}",
     err_decoder: "Não foi possível iniciar o decodificador de vídeo: {}",
     err_discovery: "Não foi possível anunciar este PC na rede (UDP 5353): {}",
-    err_port: "Não foi possível abrir a porta TCP {} do AirPlay: {}",
+    err_port: "Não foi possível abrir a porta TCP {} do AirPlay ({}). Há outro receptor aberto?",
     guide_body: "1. Conecte seu iPhone ao mesmo Wi-Fi.\n\
                  2. Central de Controle → Espelhar Tela.\n\
                  3. Selecione \"Umbral iPhone\".\n\n\
@@ -429,7 +429,7 @@ static FR: Strings = Strings {
     err_fairplay: "Échec de fairplay.dll : {}",
     err_decoder: "Impossible de démarrer le décodeur vidéo : {}",
     err_discovery: "Impossible d'annoncer ce PC sur le réseau (UDP 5353) : {}",
-    err_port: "Impossible d'ouvrir le port TCP {} d'AirPlay : {}",
+    err_port: "Impossible d'ouvrir le port TCP {} d'AirPlay ({}). Un autre récepteur est-il ouvert ?",
     guide_body: "1. Connectez votre iPhone au même Wi-Fi.\n\
                  2. Centre de contrôle → Recopie de l'écran.\n\
                  3. Sélectionnez \"Umbral iPhone\".\n\n\
@@ -501,7 +501,7 @@ static DE: Strings = Strings {
     err_fairplay: "fairplay.dll fehlgeschlagen: {}",
     err_decoder: "Video-Decoder konnte nicht gestartet werden: {}",
     err_discovery: "Dieser PC konnte im Netzwerk nicht angekündigt werden (UDP 5353): {}",
-    err_port: "AirPlay-Port TCP {} konnte nicht geöffnet werden: {}",
+    err_port: "AirPlay-Port TCP {} konnte nicht geöffnet werden ({}). Läuft ein anderer Empfänger?",
     guide_body: "1. Verbinde dein iPhone mit demselben WLAN.\n\
                  2. Kontrollzentrum → Bildschirmsynchronisierung.\n\
                  3. Wähle \"Umbral iPhone\".\n\n\
@@ -573,7 +573,7 @@ static IT: Strings = Strings {
     err_fairplay: "Errore di fairplay.dll: {}",
     err_decoder: "Impossibile avviare il decodificatore video: {}",
     err_discovery: "Impossibile annunciare questo PC in rete (UDP 5353): {}",
-    err_port: "Impossibile aprire la porta TCP {} di AirPlay: {}",
+    err_port: "Impossibile aprire la porta TCP {} di AirPlay ({}). C'è un altro ricevitore aperto?",
     guide_body: "1. Collega l'iPhone allo stesso Wi-Fi.\n\
                  2. Centro di Controllo → Duplica schermo.\n\
                  3. Seleziona \"Umbral iPhone\".\n\n\
@@ -645,7 +645,7 @@ static JA: Strings = Strings {
     err_fairplay: "fairplay.dll のエラー: {}",
     err_decoder: "映像デコーダーを開始できません: {}",
     err_discovery: "この PC をネットワークに公開できません (UDP 5353): {}",
-    err_port: "AirPlay の TCP ポート {} を開けません: {}",
+    err_port: "AirPlay の TCP ポート {} を開けません ({})。他の受信アプリが起動していませんか？",
     guide_body: "1. iPhone を同じ Wi-Fi に接続します。\n\
                  2. コントロールセンター → 画面ミラーリング。\n\
                  3. \"Umbral iPhone\" を選択します。\n\n\
@@ -717,7 +717,7 @@ static ZH: Strings = Strings {
     err_fairplay: "fairplay.dll 出错：{}",
     err_decoder: "无法启动视频解码器：{}",
     err_discovery: "无法在网络上公布此电脑 (UDP 5353)：{}",
-    err_port: "无法打开 AirPlay 的 TCP 端口 {}：{}",
+    err_port: "无法打开 AirPlay 的 TCP 端口 {} ({})。是否有其他接收端正在运行？",
     guide_body: "1. 将 iPhone 连接到同一 Wi-Fi。\n\
                  2. 打开控制中心 → 屏幕镜像。\n\
                  3. 选择 \"Umbral iPhone\"。\n\n\

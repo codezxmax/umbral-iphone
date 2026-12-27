@@ -67,6 +67,12 @@ fn uuid_from_key(public: &[u8; 32]) -> String {
     format!("{}-{}-{}-{}-{}", &x[..8], &x[8..12], &x[12..16], &x[16..20], &x[20..])
 }
 
+/// Código de un error de Windows, sin su texto: en la ventana solo caben dos líneas.
+fn short_error(e: &std::io::Error) -> String {
+    e.raw_os_error()
+        .map_or_else(|| e.to_string(), |code| format!("error {}", code))
+}
+
 fn main() {
     // Antes de crear cualquier ventana
     win32_window::enable_dpi_awareness();
@@ -154,7 +160,7 @@ fn main() {
         };
         if let Err(e) = mdns::run_mdns_responder(mdns_cfg, mdns_running, &on_event) {
             eprintln!("[mDNS] Error iniciando mDNS (UDP 5353): {}", e);
-            mdns_ui.report_issue(Issue::Discovery(e.to_string()));
+            mdns_ui.report_issue(Issue::Discovery(short_error(&e)));
         }
     });
 
@@ -339,7 +345,7 @@ fn main() {
             on_event,
         ) {
             eprintln!("[AirPlay] Error abriendo servidor AirPlay TCP {}: {}", control_port, e);
-            ap_ui.report_issue(Issue::Port(control_port, e.to_string()));
+            ap_ui.report_issue(Issue::Port(control_port, short_error(&e)));
         }
     });
 
