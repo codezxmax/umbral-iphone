@@ -119,7 +119,7 @@ flowchart LR
 | [`src/airplay.rs`](src/airplay.rs) | Servidor RTSP/HTTP AirPlay, negociación de streams y receptor TCP de video con recuperación automática |
 | [`src/fairplay.rs`](src/fairplay.rs) | Trait `FairPlayProvider` + cargador dinámico FFI de `fairplay.dll` ([`fairplay_abi.h`](fairplay_abi.h)) |
 | [`src/h264_mf.rs`](src/h264_mf.rs) | Decodificador H.264 de baja latencia vía COM FFI a Windows Media Foundation + conversión NV12 → BGRA |
-| [`src/audio.rs`](src/audio.rs) | Receptor UDP RTP de audio, jitter buffer, sincronización A/V y salida PCM vía `winmm.dll` |
+| [`src/audio.rs`](src/audio.rs) | Receptor UDP RTP de audio, jitter buffer, reenvío de paquetes perdidos, sincronización A/V y salida PCM vía `winmm.dll` |
 | [`src/win32_window.rs`](src/win32_window.rs) | Ventana frameless Windows 11, doble buffer, filtros HD, rotación, Modo Fantasma y barra flotante |
 | [`src/api.rs`](src/api.rs) | API local HTTP/JSON + exportación de frames BMP para integración desde cualquier lenguaje |
 | [`src/i18n.rs`](src/i18n.rs) | Detección automática de idioma de Windows (ES, EN, PT, FR, DE, IT, JA, ZH) |
@@ -139,6 +139,8 @@ cargo build --release
 ```
 
 El binario optimizado se genera en `target\release\umbral-iphone.exe`.
+
+Para correr también las pruebas que abren una ventana y puertos locales (las mismas del CI): `cargo test -- --include-ignored`.
 
 ### Opciones de línea de comandos
 

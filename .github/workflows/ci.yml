@@ -16,12 +16,8 @@ jobs:
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Run unit tests (incluye los decodificadores de Media Foundation)
-        shell: pwsh
-        run: |
-          # Los tests de códecs se omiten cuando existe la variable CI; aquí sí interesa correrlos
-          Remove-Item Env:CI -ErrorAction SilentlyContinue
-          cargo test
+      - name: Run all tests (también los que abren una ventana y puertos locales)
+        run: cargo test -- --include-ignored --show-output
 
       - name: Build release executable
         run: cargo build --release
@@ -53,9 +49,26 @@ jobs:
           Invoke-RestMethod 'http://127.0.0.1:7200/api/cmd?close=1' | Out-Null
           if (!$app.WaitForExit(10000)) { $app.Kill(); throw 'La app no cerró en 10 s' }
 
-      - name: Publicar ejecutable para probar antes de fusionar
+      - name: Build installer (misma versión que Cargo.toml)
+        shell: pwsh
+        run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (!(Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+          & $iscc /Qp installer\umbral-iphone.iss
+          if ($LASTEXITCODE -ne 0) { throw 'El instalador no compiló' }
+
+          $cargo = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+          $setup = (Get-Item dist_setup\Umbral-iPhone-Setup.exe).VersionInfo.ProductVersion.Trim()
+          "Cargo.toml: $cargo | instalador: $setup"
+          if ($setup -ne $cargo) { throw 'El instalador y Cargo.toml no tienen la misma versión' }
+
+      - name: Publicar ejecutable e instalador para probar antes de fusionar
         uses: actions/upload-artifact@v4
         with:
           name: umbral-iphone-prueba
-          path: target/release/umbral-iphone.exe
+          path: |
+            target/release/umbral-iphone.exe
+            dist_setup/Umbral-iPhone-Setup.exe
           retention-days: 14
