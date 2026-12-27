@@ -8,6 +8,8 @@
 use std::ffi::{c_int, c_void};
 use std::path::{Path, PathBuf};
 
+/// Los errores de `fairplay.dll` son un detalle técnico corto, sin idioma (ej. `fp_setup() = -3`): la
+/// ventana les agrega la explicación traducida.
 pub trait FairPlayProvider: Send {
     /// Procesa una petición `POST /fp-setup` (etapa 1: 16 bytes -> 142 bytes; etapa 2: 164 bytes -> 32 bytes).
     fn setup_stage(&mut self, request: &[u8]) -> Result<Vec<u8>, String>;
@@ -87,18 +89,14 @@ impl DllFairPlayProvider {
         unsafe {
             let module = LoadLibraryW(wide.as_ptr());
             if module == 0 {
-                return Err(format!("No se pudo cargar '{}'", path.display()));
+                return Err(format!("LoadLibrary: {}", std::io::Error::last_os_error()));
             }
 
             let load_sym = |name: &[u8]| -> Result<*const c_void, String> {
                 let ptr = GetProcAddress(module, name.as_ptr());
                 if ptr.is_null() {
                     let sym = String::from_utf8_lossy(&name[..name.len().saturating_sub(1)]);
-                    Err(format!(
-                        "La DLL '{}' no exporta el símbolo requerido '{}'",
-                        path.display(),
-                        sym
-                    ))
+                    Err(format!("GetProcAddress: {}", sym))
                 } else {
                     Ok(ptr)
                 }
@@ -147,7 +145,7 @@ impl DllFairPlayProvider {
             let ctx = fn_create();
             if ctx.is_null() {
                 FreeLibrary(module);
-                return Err(format!("fp_create() devolvió NULL en '{}'", path.display()));
+                return Err("fp_create() = NULL".into());
             }
 
             Ok(Self {
@@ -176,7 +174,7 @@ impl FairPlayProvider for DllFairPlayProvider {
             )
         };
         if written <= 0 || (written as usize) > out.len() {
-            return Err(format!("fp_setup() devolvió código de error {}", written));
+            return Err(format!("fp_setup() = {}", written));
         }
         out.truncate(written as usize);
         Ok(out)
@@ -188,7 +186,7 @@ impl FairPlayProvider for DllFairPlayProvider {
             (self.fn_decrypt_ekey)(self.ctx, ekey.as_ptr(), ekey.len(), key.as_mut_ptr())
         };
         if rc != 0 {
-            return Err(format!("fp_decrypt_ekey() devolvió código de error {}", rc));
+            return Err(format!("fp_decrypt_ekey() = {}", rc));
         }
         Ok(key)
     }

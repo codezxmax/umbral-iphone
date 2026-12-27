@@ -35,7 +35,7 @@ use mdns::{MdnsConfig, MdnsEvent};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use win32_window::{Issue, SharedUiState};
+use win32_window::{Issue, Progress, SharedUiState};
 
 fn parse_cli() -> (String, Option<String>, u16) {
     let args: Vec<String> = std::env::args().collect();
@@ -148,14 +148,13 @@ fn main() {
                 if let Ok(mut n) = mdns_name.lock() {
                     *n = name;
                 }
-                mdns_ui.show_idle_status();
+                mdns_ui.refresh();
             }
             MdnsEvent::NetworkChanged(ip) => mdns_ui.set_local_ip(ip),
         };
         if let Err(e) = mdns::run_mdns_responder(mdns_cfg, mdns_running, &on_event) {
-            let msg = format!("Error iniciando mDNS (UDP 5353): {}", e);
-            eprintln!("[mDNS] {}", msg);
-            mdns_ui.report_issue(Issue::Fatal(msg));
+            eprintln!("[mDNS] Error iniciando mDNS (UDP 5353): {}", e);
+            mdns_ui.report_issue(Issue::Discovery(e.to_string()));
         }
     });
 
@@ -190,9 +189,8 @@ fn main() {
         let decoder = match H264Decoder::new() {
             Ok(d) => Arc::new(Mutex::new(d)),
             Err(e) => {
-                let msg = format!("Error inicializando decodificador H.264: {}", e);
-                eprintln!("[H264] {}", msg);
-                ap_ui.report_issue(Issue::Fatal(msg));
+                eprintln!("[H264] Error inicializando decodificador H.264: {}", e);
+                ap_ui.report_issue(Issue::Decoder(e));
                 return;
             }
         };
@@ -231,24 +229,21 @@ fn main() {
                     st.fps_counter = 0;
                     st.fps_start = Instant::now();
                 }
-                ui_cb.set_status(format!("iPhone conectado ({}) — autenticando...", peer));
-                ui_cb.set_title("Umbral iPhone — Autenticando...");
+                ui_cb.show_progress(Progress::Connected(peer));
             }
             AirPlayEvent::PairVerified => {
-                ui_cb.set_status("Pair-Verify (X25519 + Ed25519) verificado OK. Esperando FairPlay...");
+                ui_cb.show_progress(Progress::Verified);
             }
-            AirPlayEvent::FairPlayRequired(msg) => {
-                ui_cb.report_issue(Issue::Session(msg));
-                ui_cb.set_title("Umbral iPhone — Requiere proveedor FairPlay");
+            AirPlayEvent::FairPlayRequired(detail) => {
+                ui_cb.show_fairplay_failure(detail);
             }
             AirPlayEvent::MirroringStarted { video_port } => {
                 println!("[AirPlay] Stream de video Mirroring activo en TCP {}", video_port);
-                ui_cb.set_status("Recibiendo video Mirroring H.264...");
+                ui_cb.show_progress(Progress::Receiving);
             }
             AirPlayEvent::MirroringStopped => {
                 ui_cb.clear_frame();
-                ui_cb.show_idle_status();
-                ui_cb.set_title("Umbral iPhone — AirPlay listo");
+                ui_cb.show_idle();
             }
             AirPlayEvent::AudioUnavailable(issue) => {
                 ui_cb.warn_no_audio(issue == AudioIssue::NoFfmpeg);
@@ -306,10 +301,7 @@ fn main() {
                                     st.fps_start = Instant::now();
                                 }
                                 ui_cb.set_fps(fps);
-                                ui_cb.set_title(format!(
-                                    "Umbral iPhone — {}x{} @ {} FPS",
-                                    w, h, fps
-                                ));
+                                ui_cb.set_title_suffix(&format!("{}x{} @ {} FPS", w, h, fps));
                             }
                         }
                     }
@@ -322,8 +314,7 @@ fn main() {
                     d.flush();
                 }
                 ui_cb.clear_frame();
-                ui_cb.show_idle_status();
-                ui_cb.set_title("Umbral iPhone — AirPlay listo");
+                ui_cb.show_idle();
             }
         });
 
@@ -338,7 +329,7 @@ fn main() {
                 println!("[FairPlay] fairplay.dll no encontrada (colócala junto al .exe o usa --fairplay <ruta>).");
                 ap_ui.report_issue(Issue::NoFairplay);
             }
-            Err(Some(reason)) => ap_ui.report_issue(Issue::Fatal(reason)),
+            Err(Some(reason)) => ap_ui.report_issue(Issue::FairplayLoad(reason)),
         }
 
         if let Err(e) = airplay::run_airplay_server(
@@ -347,9 +338,8 @@ fn main() {
             ap_running,
             on_event,
         ) {
-            let msg = format!("Error abriendo servidor AirPlay TCP {}: {}", control_port, e);
-            eprintln!("[AirPlay] {}", msg);
-            ap_ui.report_issue(Issue::Fatal(msg));
+            eprintln!("[AirPlay] Error abriendo servidor AirPlay TCP {}: {}", control_port, e);
+            ap_ui.report_issue(Issue::Port(control_port, e.to_string()));
         }
     });
 

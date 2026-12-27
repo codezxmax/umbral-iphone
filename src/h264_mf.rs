@@ -395,7 +395,7 @@ impl H264Decoder {
                 if com_inited {
                     CoUninitialize();
                 }
-                return Err(format!("MFStartup falló: 0x{:08X}", hr_mf as u32));
+                return Err(format!("MFStartup 0x{:08X}", hr_mf as u32));
             }
 
             let mut mft: *mut c_void = null_mut();
@@ -412,7 +412,7 @@ impl H264Decoder {
                     CoUninitialize();
                 }
                 return Err(format!(
-                    "No se pudo crear CMSH264DecoderMFT: 0x{:08X}",
+                    "CMSH264DecoderMFT 0x{:08X}",
                     hr as u32
                 ));
             }
@@ -433,7 +433,7 @@ impl H264Decoder {
                 if com_inited {
                     CoUninitialize();
                 }
-                return Err(format!("MFCreateMediaType falló: 0x{:08X}", hr as u32));
+                return Err(format!("MFCreateMediaType 0x{:08X}", hr as u32));
             }
             let _ = attrs_set_guid(in_type, &MF_MT_MAJOR_TYPE, &MF_MEDIA_TYPE_VIDEO);
             let _ = attrs_set_guid(in_type, &MF_MT_SUBTYPE, &MF_VIDEO_FORMAT_H264);
@@ -446,7 +446,7 @@ impl H264Decoder {
                 if com_inited {
                     CoUninitialize();
                 }
-                return Err(format!("SetInputType(H264) falló: 0x{:08X}", hr as u32));
+                return Err(format!("SetInputType(H264) 0x{:08X}", hr as u32));
             }
 
             let mut dec = Self {
@@ -484,7 +484,7 @@ impl H264Decoder {
                 let mut out_type: *mut c_void = null_mut();
                 let hr = mft_get_output_available_type(self.mft, 0, idx, &mut out_type);
                 if hr < 0 || out_type.is_null() {
-                    return Err("El decodificador H.264 no expuso formato NV12 ni IYUV".into());
+                    return Err("CMSH264DecoderMFT: NV12 / IYUV".into());
                 }
 
                 let mut subtype = Guid {
@@ -964,11 +964,78 @@ mod tests {
 
     #[test]
     fn can_initialize_windows_h264_decoder_mft() {
-        if std::env::var("CI").is_ok() {
-            return;
-        }
         let mut decoder = H264Decoder::new().expect("H264Decoder::new debe inicializarse en Windows");
         decoder.flush();
+    }
+
+    /// Separa un archivo Annex-B en paquetes como los que arma el receptor: un cuadro cada uno,
+    /// precedido de sus cabeceras (SPS/PPS) si las trae.
+    fn access_units(stream: &[u8]) -> Vec<Vec<u8>> {
+        let starts: Vec<usize> = (0..stream.len() - 3).filter(|&i| stream[i..i + 3] == [0, 0, 1]).collect();
+        let (mut units, mut unit) = (Vec::new(), Vec::new());
+        for (k, &start) in starts.iter().enumerate() {
+            let end = starts.get(k + 1).copied().unwrap_or(stream.len());
+            let nal = &stream[start + 3..end];
+            let len = nal.iter().rposition(|&b| b != 0).map_or(0, |p| p + 1);
+            unit.extend_from_slice(&[0, 0, 0, 1]);
+            unit.extend_from_slice(&nal[..len]);
+            if matches!(nal[0] & 0x1F, 1 | 5) {
+                units.push(std::mem::take(&mut unit));
+            }
+        }
+        units
+    }
+
+    // Clip de 130x98 (obliga a recortar el relleno de 16 píxeles del códec) con cuatro cuadrantes
+    // de color que cambian en cada cuadro. Solo el primero es completo; el resto depende de él.
+    const CLIP: &[u8] = include_bytes!("testdata/quadrants.h264");
+    const RED: [u8; 3] = [0, 0, 255]; // orden BGR
+    const GREEN: [u8; 3] = [0, 255, 0];
+    const BLUE: [u8; 3] = [255, 0, 0];
+    const WHITE: [u8; 3] = [255, 255, 255];
+    const BLACK: [u8; 3] = [0, 0, 0];
+    const CLIP_COLORS: [[[u8; 3]; 4]; 4] = [
+        [RED, GREEN, BLUE, WHITE],
+        [WHITE, RED, GREEN, BLUE],
+        [BLUE, WHITE, RED, GREEN],
+        [GREEN, BLUE, WHITE, BLACK],
+    ];
+
+    fn assert_quadrants(frame: &DecodedFrame, want: &[[u8; 3]; 4]) {
+        assert_eq!((frame.width, frame.height), (130, 98));
+        assert_eq!(frame.bgra.len(), 130 * 98 * 4);
+        for ((x, y), color) in [(30, 20), (100, 20), (30, 75), (100, 75)].into_iter().zip(want) {
+            let px = &frame.bgra[(y * 130 + x) * 4..][..3];
+            let off = px.iter().zip(color).any(|(a, b)| a.abs_diff(*b) > 8);
+            assert!(!off, "píxel ({},{}): {:?} en vez de {:?}", x, y, px, color);
+        }
+    }
+
+    #[test]
+    fn windows_h264_decoder_shows_the_right_pixels() {
+        let mut dec = H264Decoder::new().expect("H264Decoder::new debe inicializarse en Windows");
+        let units = access_units(CLIP);
+        assert_eq!(units.len(), 4);
+        for (i, unit) in units.iter().enumerate() {
+            let frames = dec.decode(unit, i as u32 * 16, &|| false).unwrap();
+            // Un cuadro por paquete: si el decodificador retuviera alguno, sería retraso añadido
+            assert_eq!(frames.len(), 1, "cuadro {}", i);
+            assert_quadrants(&frames[0], &CLIP_COLORS[i]);
+            dec.recycle(frames.into_iter().next().unwrap().bgra);
+        }
+    }
+
+    #[test]
+    fn skipping_stale_frames_does_not_break_the_next_ones() {
+        let mut dec = H264Decoder::new().expect("H264Decoder::new debe inicializarse en Windows");
+        let units = access_units(CLIP);
+        assert_eq!(dec.decode(&units[0], 0, &|| false).unwrap().len(), 1);
+        // Atrasados: se decodifican, porque el siguiente depende de ellos, pero no se muestran
+        assert!(dec.decode(&units[1], 16, &|| true).unwrap().is_empty());
+        assert!(dec.decode(&units[2], 32, &|| true).unwrap().is_empty());
+        let frames = dec.decode(&units[3], 48, &|| false).unwrap();
+        assert_eq!(frames.len(), 1);
+        assert_quadrants(&frames[0], &CLIP_COLORS[3]);
     }
 
     #[test]

@@ -13,7 +13,7 @@
 //! iPhone. Los programas (Python, C#, curl...) y las páginas servidas desde `localhost` no cambian.
 
 use crate::net;
-use crate::win32_window::{ApiCommand, SharedUiState};
+use crate::win32_window::{ApiCommand, SharedUiState, Switch};
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::windows::io::AsRawSocket;
@@ -188,6 +188,8 @@ fn handle_http(stream: &mut TcpStream, ui: &Arc<SharedUiState>) -> io::Result<()
                     applied += 1;
                 }
             }
+            // Los comandos los ejecuta la ventana: responder cuando ya se vean en el estado
+            ui.wait_api_commands(Duration::from_secs(1));
             let json = format!(
                 "{{\"ok\":true,\"applied\":{},\"status\":{}}}",
                 applied,
@@ -206,107 +208,67 @@ fn handle_http(stream: &mut TcpStream, ui: &Arc<SharedUiState>) -> io::Result<()
     }
 }
 
-fn apply_param(key: &str, val: &str, ui: &Arc<SharedUiState>) -> bool {
-    match key {
-        "volume" => {
-            if let Ok(pct) = val.parse::<u32>() {
-                ui.set_volume_pct(pct.min(100));
-                return true;
-            }
-        }
-        "mute" => {
-            match val {
-                "toggle" => ui.toggle_mute(),
-                "1" | "true" => ui.set_muted(true),
-                "0" | "false" => ui.set_muted(false),
-                _ => return false,
-            }
-            return true;
-        }
-        "pin" => {
-            ui.send_api_command(ApiCommand::Pin(parse_opt_bool(val)));
-            return true;
-        }
-        "ghost" => {
-            ui.send_api_command(ApiCommand::Ghost(parse_opt_bool(val)));
-            return true;
-        }
-        "fullscreen" => {
-            ui.send_api_command(ApiCommand::Fullscreen);
-            return true;
-        }
-        "opacity" => {
-            if let Ok(a) = val.parse::<u8>() {
-                ui.send_api_command(ApiCommand::Opacity(a.clamp(90, 255)));
-                return true;
-            }
-        }
-        "rotate" => {
-            let step = match val {
-                "left" | "-90" => Some(-1),
-                "right" | "90" => Some(1),
-                "0" => {
-                    ui.send_api_command(ApiCommand::SetRotation(0));
-                    return true;
-                }
-                "180" => {
-                    ui.send_api_command(ApiCommand::SetRotation(2));
-                    return true;
-                }
-                "270" => {
-                    ui.send_api_command(ApiCommand::SetRotation(3));
-                    return true;
-                }
-                _ => None,
-            };
-            if let Some(d) = step {
-                ui.send_api_command(ApiCommand::RotateDelta(d));
-                return true;
-            }
-        }
-        "mirror" => {
-            ui.send_api_command(ApiCommand::Mirror(parse_opt_bool(val)));
-            return true;
-        }
-        "sharpen" => {
-            ui.send_api_command(ApiCommand::Sharpen(parse_opt_bool(val)));
-            return true;
-        }
-        "brightness" => {
-            if let Ok(b) = val.parse::<i32>() {
-                ui.send_api_command(ApiCommand::SetBrightness(b.clamp(-30, 40)));
-                return true;
-            }
-        }
-        "contrast" => {
-            if let Ok(c) = val.parse::<i32>() {
-                ui.send_api_command(ApiCommand::SetContrast(c.clamp(0, 30)));
-                return true;
-            }
-        }
-        "audio_delay" => {
-            if let Ok(ms) = val.parse::<u32>() {
-                ui.audio_delay_ms.store(ms.min(500), Ordering::Relaxed);
-                return true;
-            }
-        }
-        "screenshot" => {
-            ui.send_api_command(ApiCommand::Screenshot);
-            return true;
-        }
-        "close" => {
-            ui.send_api_command(ApiCommand::Close);
-            return true;
-        }
-        _ => {}
-    }
-    false
+/// Lo que pide un parámetro de `/api/cmd`.
+#[derive(Debug, PartialEq, Eq)]
+enum Action {
+    Volume(u32),
+    Mute(Switch),
+    AudioDelay(u32),
+    /// Lo ejecuta el hilo de la ventana.
+    Window(ApiCommand),
 }
 
-fn parse_opt_bool(v: &str) -> Option<bool> {
-    match v {
-        "1" | "true" => Some(true),
-        "0" | "false" => Some(false),
+/// Interpreta un parámetro. Devuelve `None` si no existe o si su valor no es válido: en ese caso no
+/// se hace nada, en vez de adivinar.
+fn parse_param(key: &str, val: &str) -> Option<Action> {
+    let pressed = || parse_switch(val) == Some(Switch::On);
+    let cmd = match key {
+        "volume" => return Some(Action::Volume(val.parse::<u32>().ok()?.min(100))),
+        "mute" => return Some(Action::Mute(parse_switch(val)?)),
+        "audio_delay" => return Some(Action::AudioDelay(val.parse::<u32>().ok()?.min(500))),
+        "pin" => ApiCommand::Pin(parse_switch(val)?),
+        "ghost" => ApiCommand::Ghost(parse_switch(val)?),
+        "fullscreen" => ApiCommand::Fullscreen(parse_switch(val)?),
+        "mirror" => ApiCommand::Mirror(parse_switch(val)?),
+        "sharpen" => ApiCommand::Sharpen(parse_switch(val)?),
+        "opacity" => ApiCommand::Opacity(val.parse::<u8>().ok()?.max(90)),
+        "brightness" => ApiCommand::SetBrightness(val.parse::<i32>().ok()?.clamp(-30, 40)),
+        "contrast" => ApiCommand::SetContrast(val.parse::<i32>().ok()?.clamp(0, 30)),
+        "rotate" => match val {
+            "0" => ApiCommand::SetRotation(0),
+            "90" => ApiCommand::SetRotation(1),
+            "180" => ApiCommand::SetRotation(2),
+            "270" => ApiCommand::SetRotation(3),
+            "left" | "-90" => ApiCommand::RotateDelta(-1),
+            "right" => ApiCommand::RotateDelta(1),
+            _ => return None,
+        },
+        // `close=0` o `screenshot=false` no deben cerrar ni capturar nada
+        "screenshot" if pressed() => ApiCommand::Screenshot,
+        "close" if pressed() => ApiCommand::Close,
+        _ => return None,
+    };
+    Some(Action::Window(cmd))
+}
+
+fn apply_param(key: &str, val: &str, ui: &Arc<SharedUiState>) -> bool {
+    match parse_param(key, val) {
+        Some(Action::Volume(pct)) => ui.set_volume_pct(pct),
+        Some(Action::Mute(Switch::Toggle)) => ui.toggle_mute(),
+        Some(Action::Mute(sw)) => ui.set_muted(sw == Switch::On),
+        Some(Action::AudioDelay(ms)) => ui.audio_delay_ms.store(ms, Ordering::Relaxed),
+        Some(Action::Window(cmd)) => ui.send_api_command(cmd),
+        None => return false,
+    }
+    true
+}
+
+/// `true`/`1`, `false`/`0` o `toggle`, sin distinguir mayúsculas (Python escribe `True`).
+fn parse_switch(v: &str) -> Option<Switch> {
+    match v.to_ascii_lowercase().as_str() {
+        "1" | "true" => Some(Switch::On),
+        "0" | "false" => Some(Switch::Off),
+        "toggle" => Some(Switch::Toggle),
         _ => None,
     }
 }
@@ -383,6 +345,54 @@ mod tests {
 
     fn access(headers: &[&str]) -> Access {
         check_access(&format!("GET /api/frame.bmp HTTP/1.1\r\n{}", headers.join("\r\n")))
+    }
+
+    #[test]
+    fn valid_parameters_are_understood() {
+        use ApiCommand as C;
+        let window = |k, v| match parse_param(k, v) {
+            Some(Action::Window(c)) => c,
+            other => panic!("{}={}: {:?}", k, v, other),
+        };
+        assert_eq!(window("pin", "true"), C::Pin(Switch::On));
+        assert_eq!(window("pin", "False"), C::Pin(Switch::Off));
+        assert_eq!(window("ghost", "toggle"), C::Ghost(Switch::Toggle));
+        assert_eq!(window("fullscreen", "toggle"), C::Fullscreen(Switch::Toggle));
+        assert_eq!(window("fullscreen", "0"), C::Fullscreen(Switch::Off));
+        // Los grados son una posición; left/right son un giro
+        assert_eq!(window("rotate", "90"), C::SetRotation(1));
+        assert_eq!(window("rotate", "270"), C::SetRotation(3));
+        assert_eq!(window("rotate", "right"), C::RotateDelta(1));
+        assert_eq!(window("rotate", "left"), C::RotateDelta(-1));
+        assert_eq!(window("opacity", "10"), C::Opacity(90));
+        assert_eq!(window("brightness", "-99"), C::SetBrightness(-30));
+        assert_eq!(window("close", "1"), C::Close);
+        assert_eq!(parse_param("volume", "250"), Some(Action::Volume(100)));
+        assert_eq!(parse_param("mute", "toggle"), Some(Action::Mute(Switch::Toggle)));
+        assert_eq!(parse_param("audio_delay", "9999"), Some(Action::AudioDelay(500)));
+    }
+
+    #[test]
+    fn invalid_values_do_nothing() {
+        for key in ["pin", "ghost", "fullscreen", "mirror", "sharpen", "mute", "screenshot", "close"] {
+            for val in ["off", "no", "2", "", "tru", "-1"] {
+                assert_eq!(parse_param(key, val), None, "{}={}", key, val);
+            }
+        }
+        for (key, val) in [
+            ("close", "0"),
+            ("close", "false"),
+            ("close", "toggle"),
+            ("screenshot", "0"),
+            ("rotate", "45"),
+            ("rotate", "true"),
+            ("volume", "alto"),
+            ("volume", "-5"),
+            ("opacity", "300"),
+            ("inexistente", "1"),
+        ] {
+            assert_eq!(parse_param(key, val), None, "{}={}", key, val);
+        }
     }
 
     #[test]
