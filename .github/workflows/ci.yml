@@ -16,6 +16,12 @@ jobs:
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Diagnóstico ALAC (temporal)
+        shell: pwsh
+        run: |
+          $env:DIAG_ALAC = '1'
+          cargo test zz_diag -- --nocapture
+
       - name: Run unit tests (incluye los decodificadores de Media Foundation)
         shell: pwsh
         run: |
