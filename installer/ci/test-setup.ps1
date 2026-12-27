@@ -55,7 +55,19 @@ function Stop-App {
   if (!$script:app.WaitForExit(10000)) { $script:app.Kill(); throw 'La app no cerró en 10 s' }
 }
 
-docker pull -q $image | Out-Null
+# En los equipos de GitHub, Docker a veces tarda en arrancar o viene detenido
+function Get-PhoneImage {
+  foreach ($i in 1..60) {
+    docker pull -q $image *> $null
+    if ($LASTEXITCODE -eq 0) { return }
+    Get-Service docker -ErrorAction SilentlyContinue | Where-Object Status -eq 'Stopped' | Start-Service -ErrorAction SilentlyContinue
+    Start-Sleep -Seconds 2
+  }
+  docker pull $image
+  throw 'Docker no funciona en este equipo: sin él no hay quien haga de iPhone. Vuelve a ejecutar el trabajo.'
+}
+
+Get-PhoneImage
 Set-NetFirewallProfile -All -Enabled True -DefaultInboundAction Block
 $hostIp = (Get-NetIPAddress -AddressFamily IPv4 | Where-Object InterfaceAlias -like '*nat*' | Select-Object -First 1).IPAddress
 if (!$hostIp) { throw 'No hay red de contenedores' }
