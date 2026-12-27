@@ -3543,6 +3543,9 @@ mod tests {
             w as f64 / h as f64
         };
 
+        // Al frente: los colores se leen de la pantalla, y en el CI hay una terminal abierta que puede taparla
+        unsafe { SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE) };
+
         // El marco gris clásico de Windows no debe pintarse encima de la app en ningún momento
         const BACKGROUND: u32 = 0x120C0A;
         eventually("pantalla de espera", || win.edges(), |e| e.iter().all(|c| *c == BACKGROUND));
