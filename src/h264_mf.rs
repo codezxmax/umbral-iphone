@@ -3,6 +3,7 @@
 
 use std::ffi::c_void;
 use std::ptr::null_mut;
+use std::time::{Duration, Instant};
 
 pub struct DecodedFrame {
     pub width: u32,
@@ -606,7 +607,15 @@ impl H264Decoder {
         frames: &mut Vec<DecodedFrame>,
         is_stale: &dyn Fn() -> bool,
     ) -> Result<(), String> {
-        for _ in 0..8 {
+        // Tras un cambio de formato (conexión nueva o giro del iPhone) el decodificador puede
+        // contestar por un instante que le faltan datos aunque ya tenga la imagen. Sin reintentar,
+        // esa primera imagen no se vería hasta que el iPhone mandara otra: con la pantalla quieta,
+        // quedaba la anterior.
+        const FORMAT_CHANGE_GRACE: Duration = Duration::from_millis(40);
+        let mut pending_since: Option<Instant> = None;
+
+        let mut rounds = 0;
+        while rounds < 8 {
             let mut stream_info = MftOutputStreamInfo {
                 dw_flags: 0,
                 cb_size: 0,
@@ -649,12 +658,18 @@ impl H264Decoder {
                     com_release(out_data.p_sample);
                 }
                 self.configure_output_type()?;
+                pending_since = Some(Instant::now());
+                rounds += 1;
                 continue;
             }
 
             if hr == MF_E_TRANSFORM_NEED_MORE_INPUT {
                 if !out_data.p_sample.is_null() {
                     com_release(out_data.p_sample);
+                }
+                if pending_since.is_some_and(|t| t.elapsed() < FORMAT_CHANGE_GRACE) {
+                    std::thread::sleep(Duration::from_micros(200));
+                    continue;
                 }
                 break;
             }
@@ -666,6 +681,8 @@ impl H264Decoder {
                 return Err(format!("ProcessOutput falló: 0x{:08X}", hr as u32));
             }
 
+            pending_since = None;
+            rounds += 1;
             if !out_data.p_sample.is_null() {
                 if !is_stale() {
                     if let Some(frame) = self.extract_bgra_frame(out_data.p_sample) {
@@ -1041,38 +1058,139 @@ mod tests {
     }
 
     #[test]
-    fn first_image_after_connecting_or_turning_is_never_held_back() {
-        // Con todos los núcleos ocupados es cuando el decodificador contestaba antes de tiempo
-        let stop = std::sync::atomic::AtomicBool::new(false);
-        let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
-        std::thread::scope(|scope| {
-            for _ in 0..cores {
-                scope.spawn(|| {
-                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                        std::hint::spin_loop();
-                    }
-                });
+    fn turning_the_iphone_changes_the_format_mid_session() {
+        let mut dec = H264Decoder::new().expect("H264Decoder::new debe inicializarse en Windows");
+        let upright = &access_units(CLIP)[0];
+        let turned = &access_units(include_bytes!("testdata/quadrants_turned.h264"))[0];
+        for _ in 0..3 {
+            let frames = dec.decode(upright, 0, &|| false).unwrap();
+            assert_eq!(frames.len(), 1);
+            assert_quadrants(&frames[0], (130, 98), &CLIP_COLORS[0]);
+            dec.flush();
+            let frames = dec.decode(turned, 16, &|| false).unwrap();
+            assert_eq!(frames.len(), 1);
+            assert_quadrants(&frames[0], (98, 130), &[BLUE, RED, WHITE, GREEN]);
+            dec.flush();
+        }
+    }
+
+    /// Decodificador falso con la misma interfaz COM que el de Windows (`IMFTransform`), que
+    /// contesta a cada `ProcessOutput` lo que diga su guion. Entrega cuadros grises de 64x64.
+    #[repr(C)]
+    struct FakeMft {
+        vtable: *const [*const c_void; 26],
+        script: std::cell::RefCell<std::collections::VecDeque<HResult>>,
+        /// Respuesta cuando se acaba el guion.
+        otherwise: HResult,
+    }
+
+    mod fake {
+        use super::*;
+
+        pub extern "system" fn release(_this: *mut c_void) -> u32 {
+            0
+        }
+        pub extern "system" fn output_stream_info(_this: *mut c_void, _id: u32, info: *mut MftOutputStreamInfo) -> HResult {
+            unsafe { *info = MftOutputStreamInfo { dw_flags: 0, cb_size: 64 * 96, cb_alignment: 0 } };
+            S_OK
+        }
+        pub extern "system" fn output_available_type(_this: *mut c_void, _id: u32, index: u32, out: *mut *mut c_void) -> HResult {
+            const MF_E_NO_MORE_TYPES: HResult = 0xC00D_36B9_u32 as i32;
+            if index > 0 {
+                return MF_E_NO_MORE_TYPES;
             }
-            let result = std::panic::catch_unwind(|| {
-                let upright = &access_units(CLIP)[0];
-                let turned = &access_units(include_bytes!("testdata/quadrants_turned.h264"))[0];
-                for round in 0..25 {
-                    let mut dec = H264Decoder::new().unwrap();
-                    let frames = dec.decode(upright, 0, &|| false).unwrap();
-                    assert_eq!(frames.len(), 1, "al conectar (vuelta {})", round);
-                    assert_quadrants(&frames[0], (130, 98), &CLIP_COLORS[0]);
-                    // El iPhone gira: formato nuevo a mitad de la sesión
-                    dec.flush();
-                    let frames = dec.decode(turned, 16, &|| false).unwrap();
-                    assert_eq!(frames.len(), 1, "al girar (vuelta {})", round);
-                    assert_quadrants(&frames[0], (98, 130), &[BLUE, RED, WHITE, GREEN]);
+            unsafe {
+                MFCreateMediaType(out);
+                attrs_set_guid(*out, &MF_MT_MAJOR_TYPE, &MF_MEDIA_TYPE_VIDEO);
+                attrs_set_guid(*out, &MF_MT_SUBTYPE, &MF_VIDEO_FORMAT_NV12);
+                let set_u64: extern "system" fn(*mut c_void, *const Guid, u64) -> HResult =
+                    std::mem::transmute(vtable_entry(*out, 22));
+                set_u64(*out, &MF_MT_FRAME_SIZE, (64 << 32) | 64)
+            }
+        }
+        pub extern "system" fn set_output_type(_this: *mut c_void, _id: u32, _t: *mut c_void, _flags: u32) -> HResult {
+            S_OK
+        }
+        pub extern "system" fn process_input(_this: *mut c_void, _id: u32, _sample: *mut c_void, _flags: u32) -> HResult {
+            S_OK
+        }
+        pub extern "system" fn process_output(
+            this: *mut c_void,
+            _flags: u32,
+            _count: u32,
+            buffers: *mut MftOutputDataBuffer,
+            _status: *mut u32,
+        ) -> HResult {
+            let mft = unsafe { &*(this as *const FakeMft) };
+            let answer = mft.script.borrow_mut().pop_front().unwrap_or(mft.otherwise);
+            if answer == S_OK {
+                unsafe {
+                    let (mut buf, mut ptr, mut max, mut len) = (null_mut(), null_mut(), 0, 0);
+                    sample_convert_to_contiguous_buffer((*buffers).p_sample, &mut buf);
+                    buffer_lock(buf, &mut ptr, &mut max, &mut len);
+                    std::ptr::write_bytes(ptr, 128, 64 * 96);
+                    buffer_unlock(buf);
+                    buffer_set_current_length(buf, 64 * 96);
+                    com_release(buf);
                 }
-            });
-            stop.store(true, std::sync::atomic::Ordering::Relaxed);
-            if let Err(e) = result {
-                std::panic::resume_unwind(e);
             }
-        });
+            answer
+        }
+    }
+
+    /// Decodifica un paquete con un decodificador que sigue `script` y devuelve cuántas imágenes dio.
+    fn decode_with(script: &[HResult], otherwise: HResult) -> usize {
+        let mut vtable = [std::ptr::null::<c_void>(); 26];
+        vtable[2] = fake::release as *const c_void;
+        vtable[7] = fake::output_stream_info as *const c_void;
+        vtable[14] = fake::output_available_type as *const c_void;
+        vtable[16] = fake::set_output_type as *const c_void;
+        vtable[24] = fake::process_input as *const c_void;
+        vtable[25] = fake::process_output as *const c_void;
+        let mut mft = FakeMft {
+            vtable: &vtable,
+            script: std::cell::RefCell::new(script.iter().copied().collect()),
+            otherwise,
+        };
+        unsafe {
+            CoInitializeEx(null_mut(), COINIT_MULTITHREADED);
+            assert!(MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET) >= 0);
+        }
+        let mut dec = H264Decoder {
+            mft: (&mut mft as *mut FakeMft) as *mut c_void,
+            coded_width: 0,
+            coded_height: 0,
+            display_width: 0,
+            display_height: 0,
+            stride: 0,
+            pixel_format: PixelFormat::Nv12,
+            com_inited: true,
+            mf_started: true,
+            spare: Vec::new(),
+        };
+        dec.configure_output_type().unwrap(); // como hace `new`
+        let frames = dec.decode(&[0, 0, 0, 1, 0x65], 0, &|| false).unwrap();
+        assert!(frames.iter().all(|f| (f.width, f.height) == (64, 64) && f.bgra[0] == 130));
+        frames.len()
+    }
+
+    #[test]
+    fn first_image_after_a_format_change_is_not_held_back() {
+        const CHANGE: HResult = MF_E_TRANSFORM_STREAM_CHANGE;
+        const NEED: HResult = MF_E_TRANSFORM_NEED_MORE_INPUT;
+        // Lo normal: cambio de formato e imagen
+        assert_eq!(decode_with(&[CHANGE, S_OK], NEED), 1);
+        // Medido en Windows con la CPU ocupada: "faltan datos" y, un instante después, la imagen
+        assert_eq!(decode_with(&[CHANGE, NEED, S_OK], NEED), 1);
+        assert_eq!(decode_with(&[CHANGE, NEED, NEED, NEED, NEED, NEED, NEED, NEED, NEED, NEED, S_OK], NEED), 1);
+        // Sin cambio de formato la respuesta es definitiva: esperar solo sumaría retraso
+        assert_eq!(decode_with(&[NEED, S_OK], NEED), 0);
+        assert_eq!(decode_with(&[S_OK, NEED, S_OK], NEED), 1);
+        assert_eq!(decode_with(&[CHANGE, S_OK, NEED, S_OK], NEED), 1);
+        // Si nunca llega, se rinde pronto
+        let start = Instant::now();
+        assert_eq!(decode_with(&[CHANGE], NEED), 0);
+        assert!(start.elapsed() < Duration::from_secs(1), "{:?}", start.elapsed());
     }
 
     #[test]
